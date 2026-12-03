@@ -626,7 +626,13 @@ XrResult wait_frame(XrSession handle, const XrFrameWaitInfo *, XrFrameState * fr
 	// predictedDisplayTime races ahead of wall clock (so common_frame keeps
 	// matching the same frame), and the stream scene's 1s stall guard measures
 	// the age of a frame being redisplayed instead of the decoder's arrival rate.
-	XrTime interval = XrTime(1e9 / s->refresh_rate);
+	// Pace on the rate the server is told to encode at, not the panel rate: Wave
+	// gates the loop to whatever it can sustain (about 64 Hz here, not 75), so a
+	// panel-rate lattice puts every frame behind its own predicted display time.
+	// The PC compositor then logs "Frame late by N ms", drops the frame in
+	// comp_multi's wait_for_scheduled_free, and the encoder answers every drop
+	// with an IDR until the stream never gets past keyframes.
+	XrTime interval = XrTime(1e9 / advertised_refresh_rate(*s));
 	XrTime pace_entry = monotonic_now();
 	XrTime prev_frame_time = s->last_frame_time;
 	XrTime target = std::max(pace_entry, prev_frame_time + interval);
