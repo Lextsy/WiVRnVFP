@@ -120,6 +120,9 @@ private:
 	// API < 28 CPU path: linear images recycled between frames (see map_hardware_buffer).
 	std::vector<std::shared_ptr<mapped_hardware_buffer>> linear_pool;
 	uint64_t linear_epoch = 0;
+	// Cached scratch for the API-25 CPU path: the codec's own planes are uncached, so
+	// the conversion copies them here once instead of reading them per pixel.
+	std::vector<uint8_t> yuv_staging;
 	vk::raii::RenderPass renderpass = nullptr;
 
 	void create_sampler(const AHardwareBuffer_Desc & buffer_desc, vk::AndroidHardwareBufferFormatPropertiesANDROID & ahb_format);

@@ -24,6 +24,7 @@
 #include "utils/named_thread.h"
 #include <android/hardware_buffer.h>
 #include <cassert>
+#include <chrono>
 #include <optional>
 #include <magic_enum.hpp>
 #include <media/NdkImage.h>
@@ -368,6 +369,18 @@ void decoder::on_image_available(AImageReader * reader)
 		check(AImageReader_acquireLatestImage(image_reader.get(), &tmp), "AImageReader_acquireLatestImage");
 		image.reset(tmp);
 
+		// Delivery gap and per-frame cost, sampled once per 60 frames on each decoder
+		// thread. Whether the ceiling is the codec handing frames over or the work done
+		// here is only visible as a split, and at ~50 frames/s per eye the unthrottled
+		// version of these lines would cost more than the frame it describes.
+		thread_local std::chrono::steady_clock::time_point previous;
+		thread_local uint64_t profile_count = 0;
+		const auto entered = std::chrono::steady_clock::now();
+		const long gap_us = previous.time_since_epoch().count() == 0
+		                  ? 0
+		                  : std::chrono::duration_cast<std::chrono::microseconds>(entered - previous).count();
+		previous = entered;
+
 		int64_t fake_timestamp_ns;
 		check(AImage_getTimestamp(image.get(), &fake_timestamp_ns), "AImage_getTimestamp");
 		uint64_t frame_index = (fake_timestamp_ns + 5'000'000) / (10'000'000);
@@ -385,6 +398,15 @@ void decoder::on_image_available(AImageReader * reader)
 		assert(info->feedback.frame_index == frame_index);
 
 		auto vk_data = map_hardware_buffer(image.get());
+
+		const long work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+		                             std::chrono::steady_clock::now() - entered)
+		                             .count();
+		if ((profile_count++ % 60) == 0)
+			spdlog::info("Decoded frame profile #{}: {} ms since the previous frame arrived, {} ms to map and convert",
+			        profile_count,
+			        gap_us / 1000,
+			        work_us / 1000);
 
 		// The CPU path copied the planes into a private Vulkan image; the reader
 		// buffer is free to recycle now. Holding the AImage in the blit handle
@@ -667,6 +689,8 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		constexpr size_t linear_pool_max = 4;
 		const uint64_t epoch = ++linear_epoch;
 		std::shared_ptr<mapped_hardware_buffer> handle;
+		const auto profile_start = std::chrono::steady_clock::now();
+		bool profile_reused = false;
 		{
 			// Deliberately unlocked: map_hardware_buffer takes hbm_mutex at entry and
 			// holds it to the end, so locking it again here self-deadlocks the image
@@ -693,10 +717,13 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				if (epoch - pooled->free_epoch < 2)
 					continue;
 				pooled->free_epoch = 0;
+				profile_reused = true;
 				handle = pooled;
 				break;
 			}
 		}
+
+		const auto profile_alloc_end = std::chrono::steady_clock::now();
 
 		// Convert from AImage planes to Vulkan image
 		uint8_t * dst = nullptr;
@@ -800,6 +827,29 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				check(AImage_getPlaneRowStride(image, 2, &v_row_stride), "AImage_getPlaneRowStride(2)");
 				check(AImage_getPlanePixelStride(image, 2, &v_pixel_stride), "AImage_getPlanePixelStride(2)");
 
+				// MediaCodec's output planes are not cached. The conversion below touches
+				// every pixel three times and each of those byte loads is a bus
+				// transaction: measured at ~640 ms for a single 832x896 frame on this
+				// device, which is the whole throughput ceiling of the CPU path (the
+				// pixel arithmetic and the image allocation are both under a millisecond).
+				// Copy each plane into cached staging once with wide loads and convert
+				// from there; the strides carry over unchanged.
+				const size_t chroma_rows = (height + 1) / 2;
+				const size_t y_bytes = std::min<size_t>((size_t)y_row_stride * height, y_data_length);
+				const size_t u_bytes = std::min<size_t>((size_t)u_row_stride * chroma_rows, u_data_length);
+				const size_t v_bytes = std::min<size_t>((size_t)v_row_stride * chroma_rows, v_data_length);
+				if (yuv_staging.size() < y_bytes + u_bytes + v_bytes)
+					yuv_staging.resize(y_bytes + u_bytes + v_bytes);
+				uint8_t * y_staged = yuv_staging.data();
+				uint8_t * u_staged = y_staged + y_bytes;
+				uint8_t * v_staged = u_staged + u_bytes;
+				memcpy(y_staged, y_data, y_bytes);
+				memcpy(u_staged, u_data, u_bytes);
+				memcpy(v_staged, v_data, v_bytes);
+				y_data = y_staged;
+				u_data = u_staged;
+				v_data = v_staged;
+
 				// BT.601 conversion in fixed point (coefficients scaled by 1024)
 				for (uint32_t y = 0; y < height; y++)
 				{
@@ -853,6 +903,23 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 			};
 			if (vkFlushMappedMemoryRanges(*device, 1, &flush_range) != VK_SUCCESS)
 				spdlog::warn("Failed to flush decoded frame memory");
+		}
+
+		// Where the frame time actually goes, once per 20 frames per decoder thread:
+		// at the measured rate of a couple of decoded frames per second a finer sample
+		// rate is not needed, and the split between allocating and converting is the
+		// only way to tell a slow pixel loop from a driver that serialises on every
+		// vkCreateImage.
+		thread_local uint64_t map_profile_count = 0;
+		if ((map_profile_count++ % 20) == 0)
+		{
+			const auto profile_end = std::chrono::steady_clock::now();
+			spdlog::info("map_hardware_buffer #{}: {} ms to {} (pool {}), {} ms to convert and flush",
+			        map_profile_count,
+			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_alloc_end - profile_start).count(),
+			        profile_reused ? "reuse a pooled image" : "allocate an image",
+			        linear_pool.size(),
+			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_end - profile_alloc_end).count());
 		}
 
 		return handle;

@@ -371,28 +371,39 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   with frame ages of 60-245 ms; `Stream stalled` marks a frame older than 1 s. What the
   throttled common-frame counter shows is the real ceiling: a few decoded frames per second
   per eye at that stream size.
-- **Decoder image pooling is what lifts that ceiling.** The API-25 CPU path used to build a
-  fresh Vulkan image plus mapping for every decoded frame; `decoder::map_hardware_buffer`
-  now keeps a small pool (`linear_pool`, capped at `linear_pool_max`) of keep-mapped linear
-  staging images and recycles one once nothing refers to it (`use_count() == 1`) and it is at
-  least two epochs stale. A pool miss just allocates another, so the worst case is the old
-  behaviour plus a pointer. Measured on this rig with `xrapp` at 74 Hz, 832x896: decoded
-  blits went from ~40/s to ~108/s and frame age from a ~1730 ms median to 356 ms median,
-  11 ms minimum, `Stream stalled` only during the pairing burst and no reclamation or
-  `Frame late` on the server. A minimum age of 11 ms means the path itself is fast; the
-  remaining median is queueing in front of the CPU colour conversion, not a fixed cost.
-  Reuse of an image that the display is still scanning out is the risk this trades away, so
-  eyes-on confirmation that frames are not torn or smeared is part of evaluating it.
+- **The CPU colour conversion was reading the codec's planes byte by byte.** On API < 26 the
+  client converts YUV to RGBA itself, and `AImage_getPlaneData` hands out MediaCodec's own
+  buffers, which are **not cached**: the conversion touches every pixel three times and each
+  of those byte loads is a bus transaction. Measured at 832x896 on this device, one frame
+  spent **640-770 ms** inside `decoder::map_hardware_buffer` - while allocating the image cost
+  **0 ms** and the fixed-point BT.601 arithmetic under a millisecond, so essentially all of it
+  was uncached reads. Copying the three planes into one cached scratch buffer (`yuv_staging`)
+  and converting from there brought the same frame to **32-104 ms**, decoded delivery per eye
+  from ~1.7/s to **16.5/s** (37-57 ms between frames), and the frame age at blit from a
+  ~356 ms median to **36 ms** (p90 129 ms, minimum 0). Two decoder threads at ~40 ms per frame
+  now cap this path near 25 frames/s per eye; going further means vectorising the conversion or
+  handing it to the GPU, not touching the codec, the driver or the pool.
+- **Decoder image pooling is worth keeping but was not the throughput fix.**
+  `map_hardware_buffer` keeps a bounded pool (`linear_pool`, capped at `linear_pool_max`) of
+  keep-mapped linear staging images and recycles one once nothing refers to it
+  (`use_count() == 1`) and it is two epochs stale; a miss allocates as before. It removes the
+  per-frame `vkCreateImage` / `vkAllocateMemory` / `vkMapMemory`, which measures 0 ms once the
+  plane reads are fixed, so here it only saves allocation churn. Reusing an image the display
+  may still be scanning out is what it trades away, so eyes-on confirmation that frames are
+  neither torn nor smeared is part of evaluating it.
 - **`map_hardware_buffer` holds `hbm_mutex` from entry to return.** Locking it again anywhere
   inside that function self-deadlocks the image reader thread on the first decoded frame.
   The signature is a session that looks healthy and shows no video at all: decoders created,
   `Mediacodec format changed` twice, then complete silence - no blit counter, no miss counter,
   no exception, because the codec's output queue fills with buffers nobody recycles. Any new
   state that the pool touches is already guarded by that outer lock.
-- Compare pooling runs by the **counter values and their timestamps**, not by the number of
-  matching log lines: both `Stream blit #` and the common-frame miss counter print once per
-  60 events, so counting lines understates the rate by 60x. `Stream blit #2401` at one
-  timestamp and `#2701` 2.8 s later is 108 decoded frames per second, not two.
+- **Read the throttled counters as counters, and pick the right one.** `Stream blit #` counts
+  *presents* on the render path, not decoded frames: with a 74 Hz render loop over two eyes it
+  climbs around 150/s even when the decoders deliver a twentieth of that. Both it and
+  `Failed to find a common frame` print once per 60 events, so counting matching log lines
+  understates them by 60x; use the printed value and its timestamp. The honest decoded rate is
+  the gap in `Decoded frame profile`, and `map_hardware_buffer #` splits a frame into
+  allocate-versus-convert (once per 60 and per 20 frames on each decoder thread respectively).
 - Measured baselines on a Vive Focus Plus against a GTX 1050 Ti server, static OpenXR
   scene, 3 streams at 896x960, 60 s capture window: server to headset 60-100 KB,
   headset to server 250 KB (pose and IMU), client `xrEndFrame` rate 19 Hz, Wave
