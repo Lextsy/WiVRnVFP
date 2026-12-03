@@ -66,8 +66,8 @@ float advertised_refresh_rate(session & s)
 {
 	if (s.reported_rate > 0.0f)
 		return s.reported_rate;
-	if (s.measured_rate > 0.0f)
-		return s.measured_rate;
+	if (s.capability_rate > 0.0f)
+		return s.capability_rate;
 	return s.refresh_rate;
 }
 
@@ -776,26 +776,32 @@ XrResult end_frame(XrSession handle, const XrFrameEndInfo * info)
 	// age past the stream scene's 1s stall guard, which pops the scene and closes
 	// the connection; reporting the sustained rate keeps the server encoding at a
 	// rate the headset can consume.
+	// High-water mark with a slow leak: a fast frame raises the pace immediately,
+	// a slow frame leaks it away at roughly 3 Hz per second. An average does the
+	// opposite - it falls on the first hitch - and because the pace is what produced
+	// the sample, the loop can never climb back out.
 	XrTime now = monotonic_now();
 	if (s->last_end_frame)
 	{
 		XrTime dt = now - s->last_end_frame;
-		if (dt > 5'000'000 and dt < 500'000'000)
+		if (dt > 5'000'000)
 		{
-			float instant = 1e9f / float(dt);
-			s->measured_rate = s->measured_rate > 0.0f ? 0.75f * s->measured_rate + 0.25f * instant : instant;
+			float instant = std::min(1e9f / float(dt), s->refresh_rate);
+			float leaked = s->capability_rate > 0.0f ? s->capability_rate - 0.05f : instant;
+			s->capability_rate = std::max(instant, leaked);
 		}
 	}
 	s->last_end_frame = now;
 
-	if (s->measured_rate > 0.0f)
+	if (s->capability_rate > 0.0f)
 	{
-		float target = std::clamp(s->measured_rate, 10.0f, s->refresh_rate);
+		float target = std::clamp(s->capability_rate, 10.0f, s->refresh_rate);
 		bool first = s->reported_rate == 0.0f;
 		bool drifted = std::abs(target - s->reported_rate) > 0.1f * s->reported_rate;
 		if ((first or drifted) and now - s->last_rate_report > 1'000'000'000)
 		{
-			spdlog::info("WaveVR: announcing display refresh rate {:.1f}Hz (measured {:.1f}Hz)", target, s->measured_rate);
+			spdlog::info("WaveVR: announcing display refresh rate {:.1f}Hz (capability {:.1f}Hz)", target,
+			             s->capability_rate);
 			queue_refresh_rate_event(*s, s->reported_rate > 0.0f ? s->reported_rate : s->refresh_rate, target);
 			s->reported_rate = target;
 			s->last_rate_report = now;

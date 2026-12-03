@@ -296,12 +296,18 @@ struct session
 
 	// Cached device properties
 	float refresh_rate = 72.0f;
-	// Achieved xrEndFrame rate, EMA-filtered, and the rate last announced to the
-	// client through XR_FB_display_refresh_rate. The server paces and encodes at
-	// the announced rate; Wave composites only as fast as the app submits, and
-	// encoding faster than the headset decodes ages frames past the stream
-	// scene's 1s stall guard and tears the connection down.
-	float measured_rate = 0.0f;
+	// Sustained presentation capability: a high-water mark of the achieved
+	// xrEndFrame rate with a slow leak, plus the rate last announced to the client
+	// through XR_FB_display_refresh_rate. The server paces and encodes at the
+	// announced rate; Wave composites only as fast as the app submits, and encoding
+	// faster than the headset decodes ages frames past the stream scene's 1s stall
+	// guard and tears the connection down.
+	// This must NOT be a plain average of the achieved rate if the frame loop paces
+	// on it: pacing then follows its own output, so one slow stretch (session setup,
+	// a launcher overlay popping, a decode hitch) lowers the pace, which lowers the
+	// measured rate in turn, and the loop ratchets down to the announcement's 10 Hz
+	// clamp - measured, not hypothetical.
+	float capability_rate = 0.0f;
 	float reported_rate = 0.0f;
 	XrTime last_end_frame = 0;
 	XrTime last_rate_report = 0;
