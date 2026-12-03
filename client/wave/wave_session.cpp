@@ -493,7 +493,8 @@ XrResult locate_space_impl(XrSpace space_handle, XrSpace base_handle, XrSpaceLoc
 	// Same rotation-convention conversion as locate_views.
 	pose.orientation = XrQuaternionf{-q.x, -q.y, -q.z, q.w};
 	pose.position = matrix_translation(relative);
-	flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+	flags = XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT |
+	        XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
 	return XR_SUCCESS;
 }
 } // namespace
@@ -592,7 +593,13 @@ XrResult locate_views(XrSession handle, const XrViewLocateInfo * info, XrViewSta
 	}
 
 	view_state->type = XR_TYPE_VIEW_STATE;
-	view_state->viewStateFlags = XR_SPACE_LOCATION_POSITION_TRACKED_BIT | XR_SPACE_LOCATION_ORIENTATION_TRACKED_BIT;
+	// A relation has to say both that it is valid and that it is tracked: the PC
+	// runtime mirrors all four bits into its own space-relation flags, and views
+	// missing either are reported invalid to the application, which then never
+	// submits a frame. The old value copied from XrSpaceLocation's "tracked"
+	// constants carried only the tracked pair, i.e. "known invalid".
+	view_state->viewStateFlags = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT |
+	                             XR_VIEW_STATE_POSITION_TRACKED_BIT | XR_VIEW_STATE_ORIENTATION_TRACKED_BIT;
 
 	return XR_SUCCESS;
 }
