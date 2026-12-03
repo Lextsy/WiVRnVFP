@@ -308,10 +308,11 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   fault; do not debug them as a missing stream.
 - `Failed to find a common frame for all decoders` is the throughput signal for the API-25
   CPU blit path, not a protocol error: the two **eye** decoders hold no frame index in
-  common, so decoded video is arriving much slower than the server encodes it. At these
-  rates it is true almost every frame, so it is logged once per 60 misses with the running
-  count (`scenes::stream::common_frame_misses`); four log lines per frame on the render
-  thread cost more than the frame they describe.
+  common, so decoded video is arriving much slower than the server encodes it. Measured
+  68 misses/s against a 65-75 Hz render loop - essentially every frame misses. At that rate
+  four log lines per frame on the render thread cost more than the frame they describe, so
+  it is logged once per 60 misses with the running count
+  (`scenes::stream::common_frame_misses`).
 - Measured baselines, same rig, after the JNI fixes with `xrapp` attached: pairing through
   `wivrn+tcp://:PIN@host` reaches `XR_SESSION_STATE_FOCUSED` and logs `Using pin`, then
   `Created MediaCodec decoder for video/hevc` three times (832x896, 832x896, 832x448 at
@@ -341,15 +342,15 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   swapchains that `xrEndFrame` submits) and renders the swapchain locally, handing out
   images round-robin, instead of stalling the frame loop on a queue that never rotates.
   Presentation resumes automatically if Wave starts yielding again.
-- **The two eye queues drift out of phase.** `xrAcquireSwapchainImage` checks that every
-  array element of the eye swapchain offers the same Wave texture index and warns
-  `WaveVR: eye 1 offers texture 2, expected 0`. On a live stream that warning fires about 35
-  times a second - the queues agree almost never. An OpenXR array swapchain has one acquired
-  index for both eyes, so the shim renders both eyes at eye 0's index while Wave samples eye
-  1's own available slot, and the right eye is submitted into a slot the compositor is not
-  reading. Nothing re-synchronises the queues; the options are waiting for the indices to
-  agree (costs frames) or submitting each eye at its own index (the projection-layer submit
-  has to carry per-eye texture indices).
+- **The two eye queues drift out of phase, so acquire waits for them to agree.** An OpenXR
+  array swapchain has one acquired index, so the client renders both eyes into the same slot,
+  while Wave rotates the eye queues at slightly different times (`SubmitFrame` is a per-eye
+  IPC a few milliseconds apart): `WVR_GetAvailableTextureIndex` disagreed between the two
+  queues on roughly half of all acquires (~35/s). Handing out eye 0's slot then writes into a
+  texture Wave may still be presenting for eye 1. `acquire_swapchain_image` now polls in 1 ms
+  steps, bounded to 4 ms, until every queue offers the same index. Over 60 s of streaming that
+  wait always succeeded - zero out-of-phase frames, zero `Stream stalled`, and the frame loop
+  still measures 65-75 Hz, so the wait costs nothing.
 - **Frame pacing** comes from polling `WVR_GetAvailableTextureIndex` in
   `xrAcquireSwapchainImage`; it is the only pacing source the shim has.
 - **Client/server library versions.** The bundled `wvr_client.aar` is Wave **3.1.5**

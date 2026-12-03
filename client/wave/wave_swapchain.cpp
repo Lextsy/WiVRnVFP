@@ -360,15 +360,42 @@ XrResult acquire_swapchain_image(XrSwapchain handle, const XrSwapchainImageAcqui
 		sc->rendered_locally = false;
 	}
 
-	// Wave-composited eyes must offer the same slot; a locally rendered
-	// swapchain hands out its own round-robin index.
-	if (not sc->rendered_locally)
+	// Wave-composited eyes must offer the same slot: an OpenXR array swapchain has a
+	// single acquired index, so the client renders every eye into that one slot. Wave
+	// rotates the eye queues at slightly different times (SubmitFrame is a per-eye IPC a
+	// few milliseconds apart), so the queues disagree about half the time; writing at eye
+	// 0's slot then overwrites a texture Wave may still be presenting for eye 1. Wait a
+	// bounded span for the queues to line up, and only fall back to eye 0's slot if they
+	// never do.
+	if (not sc->rendered_locally and sc->array_size > 1)
 	{
-		for (uint32_t i = 1; i < sc->array_size; ++i)
+		constexpr int phase_poll_limit = 4;
+		int phase_polls = 0;
+		for (; phase_polls < phase_poll_limit; ++phase_polls)
 		{
-			int32_t other = api->GetAvailableTextureIndex(sc->queues[i]);
-			if (other != available)
-				spdlog::warn("WaveVR: eye {} offers texture {}, expected {}", i, other, available);
+			bool agreed = true;
+			for (uint32_t i = 1; i < sc->array_size; ++i)
+				if (api->GetAvailableTextureIndex(sc->queues[i]) != available)
+					agreed = false;
+			if (agreed)
+				break;
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			// Eye 0 can hand back a newer texture while waiting; follow it.
+			if (int32_t again = api->GetAvailableTextureIndex(sc->queues[0]); again >= 0)
+				available = again;
+		}
+
+		if (phase_polls >= phase_poll_limit)
+		{
+			static uint64_t phase_misses = 0;
+			if (phase_misses++ % 60 == 0)
+			{
+				std::string state;
+				for (uint32_t q = 1; q < sc->array_size; ++q)
+					state += fmt::format(" queue{}={}", q, api->GetAvailableTextureIndex(sc->queues[q]));
+				spdlog::warn("WaveVR: eye queues still out of phase after {}ms ({} so far), eye 0 offers {},{}",
+				             phase_poll_limit, phase_misses, available, state);
+			}
 		}
 	}
 
