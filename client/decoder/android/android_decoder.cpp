@@ -24,6 +24,7 @@
 #include "utils/named_thread.h"
 #include <android/hardware_buffer.h>
 #include <cassert>
+#include <optional>
 #include <magic_enum.hpp>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
@@ -345,6 +346,13 @@ void decoder::on_image_available(AImageReader * reader)
 	// Executed on image reader thread
 
 	decltype(android_blit_handle::aimage) image;
+	// Declared outside the try: once the frame's info is popped off the queue it is
+	// the only thing that will ever carry its feedback back to the PC. If the plane
+	// copy or the Vulkan mapping throws and that feedback is dropped with it, the
+	// server never releases the image the frame was encoded into and the compositor
+	// recovers images only through its timeout - a stream of a fraction of a frame
+	// per second, with nothing in the client log because the catch below is silent.
+	std::optional<frame_info> info;
 	try
 	{
 		AImage * tmp;
@@ -357,7 +365,7 @@ void decoder::on_image_available(AImageReader * reader)
 
 		frame_infos.drop_until([frame_index](auto & x) { return x.feedback.frame_index >= frame_index; });
 
-		auto info = frame_infos.pop_if([frame_index](auto & x) { return x.feedback.frame_index == frame_index; });
+		info = frame_infos.pop_if([frame_index](auto & x) { return x.feedback.frame_index == frame_index; });
 
 		if (!info)
 		{
@@ -391,9 +399,30 @@ void decoder::on_image_available(AImageReader * reader)
 
 		if (auto scene = weak_scene.lock())
 			scene->push_blit_handle(accumulator, std::move(handle));
+
+		// The blit handle copied the feedback and reports it when the frame's fence
+		// signals, so this path has nothing left to return.
+		info.reset();
+	}
+	catch (std::exception & e)
+	{
+		static uint64_t drop_log = 0;
+		if ((drop_log++ % 60) == 0)
+			spdlog::warn("Dropped decoded frame ({} so far): {}", drop_log, e.what());
 	}
 	catch (...)
 	{
+		static uint64_t drop_log = 0;
+		if ((drop_log++ % 60) == 0)
+			spdlog::warn("Dropped decoded frame ({} so far): unknown exception", drop_log);
+	}
+
+	// Feedback the blit handle never took: hand it back so the server releases the
+	// image this frame was encoded into instead of waiting for its frame timeout.
+	if (info)
+	{
+		if (auto scene = weak_scene.lock())
+			scene->send_feedback(info->feedback);
 	}
 }
 
