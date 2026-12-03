@@ -117,6 +117,9 @@ private:
 	static void on_media_output_available(AMediaCodec *, void * userdata, int32_t index, AMediaCodecBufferInfo * bufferInfo);
 
 	std::unordered_map<AHardwareBuffer *, std::shared_ptr<mapped_hardware_buffer>> hardware_buffer_map;
+	// API < 28 CPU path: linear images recycled between frames (see map_hardware_buffer).
+	std::vector<std::shared_ptr<mapped_hardware_buffer>> linear_pool;
+	uint64_t linear_epoch = 0;
 	vk::raii::RenderPass renderpass = nullptr;
 
 	void create_sampler(const AHardwareBuffer_Desc & buffer_desc, vk::AndroidHardwareBufferFormatPropertiesANDROID & ahb_format);

@@ -371,6 +371,28 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   with frame ages of 60-245 ms; `Stream stalled` marks a frame older than 1 s. What the
   throttled common-frame counter shows is the real ceiling: a few decoded frames per second
   per eye at that stream size.
+- **Decoder image pooling is what lifts that ceiling.** The API-25 CPU path used to build a
+  fresh Vulkan image plus mapping for every decoded frame; `decoder::map_hardware_buffer`
+  now keeps a small pool (`linear_pool`, capped at `linear_pool_max`) of keep-mapped linear
+  staging images and recycles one once nothing refers to it (`use_count() == 1`) and it is at
+  least two epochs stale. A pool miss just allocates another, so the worst case is the old
+  behaviour plus a pointer. Measured on this rig with `xrapp` at 74 Hz, 832x896: decoded
+  blits went from ~40/s to ~108/s and frame age from a ~1730 ms median to 356 ms median,
+  11 ms minimum, `Stream stalled` only during the pairing burst and no reclamation or
+  `Frame late` on the server. A minimum age of 11 ms means the path itself is fast; the
+  remaining median is queueing in front of the CPU colour conversion, not a fixed cost.
+  Reuse of an image that the display is still scanning out is the risk this trades away, so
+  eyes-on confirmation that frames are not torn or smeared is part of evaluating it.
+- **`map_hardware_buffer` holds `hbm_mutex` from entry to return.** Locking it again anywhere
+  inside that function self-deadlocks the image reader thread on the first decoded frame.
+  The signature is a session that looks healthy and shows no video at all: decoders created,
+  `Mediacodec format changed` twice, then complete silence - no blit counter, no miss counter,
+  no exception, because the codec's output queue fills with buffers nobody recycles. Any new
+  state that the pool touches is already guarded by that outer lock.
+- Compare pooling runs by the **counter values and their timestamps**, not by the number of
+  matching log lines: both `Stream blit #` and the common-frame miss counter print once per
+  60 events, so counting lines understates the rate by 60x. `Stream blit #2401` at one
+  timestamp and `#2701` 2.8 s later is 108 decoded frames per second, not two.
 - Measured baselines on a Vive Focus Plus against a GTX 1050 Ti server, static OpenXR
   scene, 3 streams at 896x960, 60 s capture window: server to headset 60-100 KB,
   headset to server 250 KB (pose and IMU), client `xrEndFrame` rate 19 Hz, Wave

@@ -47,6 +47,15 @@ struct wivrn::android::decoder::mapped_hardware_buffer
 	vk::Extent2D extent{};
 	vk::raii::ImageView image_view = nullptr;
 	vk::ImageLayout layout = vk::ImageLayout::eUndefined;
+
+	// API < 28 CPU path: a reused linear image stays mapped for the entry's whole
+	// life, so a decoded frame never pays for vkAllocateMemory/vkMapMemory again.
+	// mapped already includes the linear layout offset; written rows are published
+	// with vkFlushMappedMemoryRanges instead of vkUnmapMemory.
+	uint8_t * mapped = nullptr;
+	size_t row_pitch = 0;
+	VkDeviceSize mapped_size = 0;
+	uint64_t free_epoch = 0; // map_hardware_buffer call at which it was first seen unused
 };
 
 namespace
@@ -652,45 +661,118 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		if (format == AIMAGE_FORMAT_YUV_420_888)
 			vk_format = vk::Format::eB8G8R8A8Unorm;
 
-		vk::ImageCreateInfo img_info{
-		        .flags = {},
-		        .imageType = vk::ImageType::e2D,
-		        .format = vk_format,
-		        .extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
-		        .mipLevels = 1,
-		        .arrayLayers = 1,
-		        .samples = vk::SampleCountFlagBits::e1,
-		        .tiling = vk::ImageTiling::eLinear,
-		        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
-		        .sharingMode = vk::SharingMode::eExclusive,
-		        .initialLayout = vk::ImageLayout::eUndefined,
-		};
-
-		vk::raii::Image vimage(device, img_info);
-
-		auto [mem_reqs, dedicated] = device.getImageMemoryRequirements2<vk::MemoryRequirements2, vk::MemoryDedicatedRequirements>({.image = *vimage});
-		vk::MemoryAllocateInfo mem_info{
-		        .allocationSize = mem_reqs.memoryRequirements.size,
-		        .memoryTypeIndex = (uint32_t)(ffs(mem_reqs.memoryRequirements.memoryTypeBits) - 1),
-		};
-
-		vk::raii::DeviceMemory memory(device, mem_info);
-		vimage.bindMemory(*memory, 0);
+		// Reusing the linear image is what makes this path affordable: vkCreateImage
+		// plus vkAllocateMemory plus vkMapMemory of a ~3 MB host-visible buffer costs
+		// an order of magnitude more per frame than the pixel conversion itself.
+		constexpr size_t linear_pool_max = 4;
+		const uint64_t epoch = ++linear_epoch;
+		std::shared_ptr<mapped_hardware_buffer> handle;
+		{
+			// Deliberately unlocked: map_hardware_buffer takes hbm_mutex at entry and
+			// holds it to the end, so locking it again here self-deadlocks the image
+			// reader thread on the first decoded frame - the codec's output queue then
+			// fills and the stream dies without a single log line.
+			for (auto & pooled: linear_pool)
+			{
+				if (pooled->extent.width != uint32_t(width) or pooled->extent.height != uint32_t(height))
+					continue;
+				// use_count()==1 means only the pool holds it, so the render loop
+				// stopped sampling it. Reuse it only once it has been free across two
+				// frames: the writes below must not land in an image the GPU is still
+				// reading, which is a stricter rule than destroying the entry needed.
+				if (pooled.use_count() > 1)
+				{
+					pooled->free_epoch = 0;
+					continue;
+				}
+				if (pooled->free_epoch == 0)
+				{
+					pooled->free_epoch = epoch;
+					continue;
+				}
+				if (epoch - pooled->free_epoch < 2)
+					continue;
+				pooled->free_epoch = 0;
+				handle = pooled;
+				break;
+			}
+		}
 
 		// Convert from AImage planes to Vulkan image
-		void * mapped = nullptr;
-		VkResult map_result = vkMapMemory(*device, *memory, 0, mem_reqs.memoryRequirements.size, 0, &mapped);
-		if (map_result != VK_SUCCESS)
+		uint8_t * dst = nullptr;
+		size_t dst_row_pitch = 0;
+		if (not handle)
 		{
-			throw std::runtime_error("vkMapMemory failed");
+			vk::ImageCreateInfo img_info{
+			        .flags = {},
+			        .imageType = vk::ImageType::e2D,
+			        .format = vk_format,
+			        .extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
+			        .mipLevels = 1,
+			        .arrayLayers = 1,
+			        .samples = vk::SampleCountFlagBits::e1,
+			        .tiling = vk::ImageTiling::eLinear,
+			        .usage = vk::ImageUsageFlagBits::eTransferDst | vk::ImageUsageFlagBits::eSampled,
+			        .sharingMode = vk::SharingMode::eExclusive,
+			        .initialLayout = vk::ImageLayout::eUndefined,
+			};
+
+			vk::raii::Image vimage(device, img_info);
+
+			auto [mem_reqs, dedicated] = device.getImageMemoryRequirements2<vk::MemoryRequirements2, vk::MemoryDedicatedRequirements>({.image = *vimage});
+			vk::MemoryAllocateInfo mem_info{
+			        .allocationSize = mem_reqs.memoryRequirements.size,
+			        .memoryTypeIndex = (uint32_t)(ffs(mem_reqs.memoryRequirements.memoryTypeBits) - 1),
+			};
+
+			vk::raii::DeviceMemory memory(device, mem_info);
+			vimage.bindMemory(*memory, 0);
+
+			void * mapped = nullptr;
+			VkResult map_result = vkMapMemory(*device, *memory, 0, mem_reqs.memoryRequirements.size, 0, &mapped);
+			if (map_result != VK_SUCCESS)
+				throw std::runtime_error("vkMapMemory failed");
+
+			// Linear images have a driver-chosen row pitch, not width * bytes_per_pixel
+			vk::SubresourceLayout linear_layout = vimage.getSubresourceLayout(vk::ImageSubresource{
+			        vk::ImageAspectFlagBits::eColor,
+			        0,
+			        0});
+
+			vk::raii::ImageView image_view(device, vk::ImageViewCreateInfo{
+			                                               .image = *vimage,
+			                                               .viewType = vk::ImageViewType::e2D,
+			                                               .format = vk_format,
+			                                               .components = {vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG, vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA},
+			                                               .subresourceRange = {
+			                                                       .aspectMask = vk::ImageAspectFlagBits::eColor,
+			                                                       .baseMipLevel = 0,
+			                                                       .levelCount = 1,
+			                                                       .baseArrayLayer = 0,
+			                                                       .layerCount = 1,
+			                                               },
+			                                       });
+
+			handle = std::make_shared<mapped_hardware_buffer>();
+			handle->vimage = std::move(vimage);
+			handle->image_view = std::move(image_view);
+			handle->memory = std::move(memory);
+			handle->extent = vk::Extent2D{
+			        .width = static_cast<uint32_t>(width),
+			        .height = static_cast<uint32_t>(height),
+			};
+			// Kept mapped for the entry's whole life.
+			handle->mapped = static_cast<uint8_t *>(mapped) + linear_layout.offset;
+			handle->row_pitch = linear_layout.rowPitch;
+			handle->mapped_size = mem_reqs.memoryRequirements.size;
+
+			if (linear_pool.size() < linear_pool_max)
+				linear_pool.push_back(handle);
+			// Above the cap the entry is still usable, it is simply not recycled.
 		}
-		// Linear images have a driver-chosen row pitch, not width * bytes_per_pixel
-		vk::SubresourceLayout linear_layout = vimage.getSubresourceLayout(vk::ImageSubresource{
-		        vk::ImageAspectFlagBits::eColor,
-		        0,
-		        0});
-		uint8_t * dst = static_cast<uint8_t *>(mapped) + linear_layout.offset;
-		const size_t dst_row_pitch = linear_layout.rowPitch;
+
+		dst = handle->mapped;
+		dst_row_pitch = handle->row_pitch;
 
 		switch (format)
 		{
@@ -759,30 +841,19 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 			}
 		}
 
-		vkUnmapMemory(*device, *memory);
-
-		vk::raii::ImageView image_view(device, vk::ImageViewCreateInfo{
-		                                               .image = *vimage,
-		                                               .viewType = vk::ImageViewType::e2D,
-		                                               .format = vk_format,
-		                                               .components = {vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG, vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA},
-		                                               .subresourceRange = {
-		                                                       .aspectMask = vk::ImageAspectFlagBits::eColor,
-		                                                       .baseMipLevel = 0,
-		                                                       .levelCount = 1,
-		                                                       .baseArrayLayer = 0,
-		                                                       .layerCount = 1,
-		                                               },
-		                                       });
-
-		auto handle = std::make_shared<mapped_hardware_buffer>();
-		handle->vimage = std::move(vimage);
-		handle->image_view = std::move(image_view);
-		handle->memory = std::move(memory);
-		handle->extent = vk::Extent2D{
-		        .width = static_cast<uint32_t>(width),
-		        .height = static_cast<uint32_t>(height),
-		};
+		// The memory may be host-cached, so the written rows have to be published
+		// before the GPU samples them - vkUnmapMemory used to do this implicitly.
+		if (handle->mapped)
+		{
+			const VkMappedMemoryRange flush_range{
+			        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+			        .memory = *handle->memory,
+			        .offset = 0,
+			        .size = handle->mapped_size,
+			};
+			if (vkFlushMappedMemoryRanges(*device, 1, &flush_range) != VK_SUCCESS)
+				spdlog::warn("Failed to flush decoded frame memory");
+		}
 
 		return handle;
 	}
