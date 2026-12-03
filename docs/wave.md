@@ -441,6 +441,20 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
 
 These appear at startup or teardown and do not affect the session:
 
+- Controller-sleep nag: the "reconnect your controllers" overlay is drawn by
+  `vive.wave.vr.oem` (`/system/app/oem_service`, layout
+  `res/layout/controller_disconnect_layout.xml`), not by the launcher, and its gate is
+  the native `htc::renderer::OverlayManager::needShowController()` in
+  `lib/armeabi-v7a/liboverlay_api.so`, driven by `WVR_EventType_DeviceDisconnected`.
+  There is no supported switch: Wave SDK exposes no notification/sleep API, and the
+  runtime's config table (`wo_sleep_duration` next to `wo_see_through_enable` and friends)
+  lives in the Wave service's private data - it is not in `settings`, not on `/sdcard`,
+  and not written by `com.htc.vive.kioskenabler`, which only handles controller focus and
+  role. The only adb-level removal is
+  `pm disable-user --user 0 vive.wave.vr.oem`, which also removes the low-battery and
+  pairing overlays (`pm enable` restores them), so do it only inside a measurement run.
+  When a VR application is in the foreground the nag was never on-screen across three
+  sessions, so sustained-rate numbers taken during a session are not contaminated by it.
 - `ClassNotFoundException: com.htc.vr.core.plugin.VRClientPlugin`
 - `QVR_API_NOT_SUPPORTED` (eye tracking), `Loading config file from vendors has failed`,
   `Undefined variable -- gWaveNumOfVsyncToPredict_APP/_ATW`
