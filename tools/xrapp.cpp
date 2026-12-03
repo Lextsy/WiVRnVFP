@@ -142,7 +142,7 @@ void clear_image(VkCommandBuffer cmdbuf, VkImage image, const std::array<float, 
 	                     nullptr, 1, &to_transfer);
 
 	vkCmdClearColorImage(cmdbuf, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-	                     reinterpret_cast<const VkClearColorValue *>(color.data()), 1, nullptr);
+	                     reinterpret_cast<const VkClearColorValue *>(color.data()), 1, &range);
 
 	VkImageMemoryBarrier to_read{
 	    .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -571,14 +571,26 @@ int main(int argc, char * * argv)
 
 	// ---- frame loop ---------------------------------------------------------
 
-	const XrReferenceSpaceCreateInfo reference_create{
-	    .type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
-	    .next = nullptr,
-	    .referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE,
-	    .poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}},
+	// A STAGE space needs a stage transform; without one Monado reports every
+	// located view as invalid, which from the outside looks exactly like a dead
+	// stream. Pick with XRAPP_SPACE=stage|local (default STAGE, like a room-scale
+	// app) and fall back to LOCAL below if STAGE never yields a valid view.
+	XrReferenceSpaceType space_type = XR_REFERENCE_SPACE_TYPE_STAGE;
+	if (const char * s = getenv("XRAPP_SPACE"); s and std::strcmp(s, "local") == 0)
+		space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
+	auto make_space = [&](XrReferenceSpaceType type) {
+		const XrReferenceSpaceCreateInfo info{
+		        .type = XR_TYPE_REFERENCE_SPACE_CREATE_INFO,
+		        .next = nullptr,
+		        .referenceSpaceType = type,
+		        .poseInReferenceSpace = {{0, 0, 0, 1}, {0, 0, 0}},
+		};
+		XrSpace s{XR_NULL_HANDLE};
+		check(xrCreateReferenceSpace(session, &info, &s), "xrCreateReferenceSpace");
+		return s;
 	};
-	XrSpace space{XR_NULL_HANDLE};
-	check(xrCreateReferenceSpace(session, &reference_create, &space), "xrCreateReferenceSpace");
+	XrSpace space = make_space(space_type);
+	log("reference space: %s", space_type == XR_REFERENCE_SPACE_TYPE_STAGE ? "STAGE" : "LOCAL");
 
 	std::array<XrView, 2> view_poses{};
 	for (auto & v: view_poses)
@@ -609,11 +621,14 @@ int main(int argc, char * * argv)
 	bool session_running = false;
 	bool exiting = false;
 	uint64_t frames = 0;
+	uint64_t loops = 0; // traced separately: skipped frames are not submissions
+	uint64_t invalid_views = 0; // consecutive frames without a valid view pose
 	const auto started = std::chrono::steady_clock::now();
 	auto reported = started;
 
 	while (running)
 	{
+		++loops;
 		while (xrPollEvent(instance, &event) == XR_SUCCESS)
 		{
 			if (event.type == XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED)
@@ -660,7 +675,13 @@ int main(int argc, char * * argv)
 			break;
 
 		XrFrameState frame_state{XR_TYPE_FRAME_STATE, nullptr, 0, XR_FALSE, 0};
+		const bool trace = loops <= 8;
+		if (trace)
+			log("frame %lu: xrWaitFrame", frames);
 		check(xrWaitFrame(session, nullptr, &frame_state), "xrWaitFrame");
+		if (trace)
+			log("frame %lu: waited, shouldRender=%d displayTime=%lld", frames, int(frame_state.shouldRender),
+			    (long long)frame_state.predictedDisplayTime);
 		check(xrBeginFrame(session, nullptr), "xrBeginFrame");
 
 		if (frame_state.shouldRender == XR_FALSE)
@@ -670,6 +691,8 @@ int main(int argc, char * * argv)
 			const XrFrameEndInfo skip{XR_TYPE_FRAME_END_INFO, nullptr, frame_state.predictedDisplayTime,
 			                          XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 0, nullptr};
 			check(xrEndFrame(session, &skip), "xrEndFrame (empty)");
+			if (trace)
+				log("frame %lu: ended empty", frames);
 			continue;
 		}
 
@@ -691,8 +714,21 @@ int main(int argc, char * * argv)
 			const XrFrameEndInfo skip{XR_TYPE_FRAME_END_INFO, nullptr, frame_state.predictedDisplayTime,
 			                          XR_ENVIRONMENT_BLEND_MODE_OPAQUE, 0, nullptr};
 			check(xrEndFrame(session, &skip), "xrEndFrame (empty)");
+			if (trace)
+				log("frame %lu: locate incomplete (result %d flags %#x), ended empty", frames, int(locate),
+				    unsigned(view_state.viewStateFlags));
+			if (++invalid_views == 60 and space_type == XR_REFERENCE_SPACE_TYPE_STAGE)
+			{
+				log("60 frames without a valid view on a STAGE space: this session has no stage "
+				    "transform, recreating the reference space as LOCAL");
+				xrDestroySpace(space);
+				space_type = XR_REFERENCE_SPACE_TYPE_LOCAL;
+				space = make_space(space_type);
+				invalid_views = 0;
+			}
 			continue;
 		}
+		invalid_views = 0;
 
 		std::array<uint32_t, 2> acquired_index{};
 		std::array<VkImage, 2> cleared{};
@@ -703,6 +739,8 @@ int main(int argc, char * * argv)
 			check(xrWaitSwapchainImage(swapchains[i], &wait_info), "xrWaitSwapchainImage");
 			cleared[i] = images[i][acquired_index[i]].image;
 		}
+		if (trace)
+			log("frame %lu: located %u, acquired %u/%u", frames, located, acquired_index[0], acquired_index[1]);
 
 		check_vk(vkResetFences(vk_device, 1, &fence), "vkResetFences");
 		check_vk(vkResetCommandBuffer(cmdbuf, 0), "vkResetCommandBuffer");
@@ -726,6 +764,8 @@ int main(int argc, char * * argv)
 		};
 		check_vk(vkQueueSubmit(queue, 1, &submit, fence), "vkQueueSubmit");
 		check_vk(vkWaitForFences(vk_device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences");
+		if (trace)
+			log("frame %lu: gpu done", frames);
 
 		for (uint32_t i = 0; i < located; ++i)
 			check(xrReleaseSwapchainImage(swapchains[i], &release_info), "xrReleaseSwapchainImage");
@@ -754,6 +794,8 @@ int main(int argc, char * * argv)
 		    layers,
 		};
 		check(xrEndFrame(session, &frame_end), "xrEndFrame");
+		if (trace)
+			log("frame %lu: endFrame with %u views", frames, located);
 
 		++frames;
 		const auto now = std::chrono::steady_clock::now();
