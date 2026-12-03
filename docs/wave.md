@@ -337,6 +337,15 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   (`client/android/jnipp.h`) scopes one JNI local frame per call and `klass` releases the
   class reference it globalises; the permission cache is keyed by string content so the
   GUI stops calling into Java every frame.
+- **Any early return from `map_hardware_buffer` must still release the MediaCodec output
+  buffer**, or the decoder stops forever after its format change: the API-25 path holds a
+  small fixed set of output buffers, and one that is never handed back is one the codec
+  will not refill. The signature is `Created MediaCodec decoder for video/hevc` ×3 and
+  `Mediacodec format changed` ×2 in the app log, then nothing at all - no `Stream blit #`,
+  no `Failed to find a common frame`, no error, no crash - while the server's compositor
+  keeps completing frames and falls back to timeout reclamation. Because both client
+  markers are throttled to one line per 60 events, "silence" here means zero events, not
+  too few; confirm with the socket counters.
 - **The alpha decoder is idle unless the application asks for alpha blending.** The client
   always creates three decoders (left, right, alpha), but the server only encodes stream 2
   when the composed frame's environment blend mode is `XRT_BLEND_MODE_ALPHA_BLEND`
@@ -395,18 +404,27 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   still measures 65-75 Hz, so the wait costs nothing.
 - **Frame pacing** comes from polling `WVR_GetAvailableTextureIndex` in
   `xrAcquireSwapchainImage`; it is the only pacing source the shim has.
-- **The pace interval must equal the announced rate.** `xrWaitFrame` used to pace on
-  `WVR_GetRenderProps().refreshRate` (75 Hz) while Wave gates the loop near 64 Hz, so
-  predicted display times advanced 13.3 ms per frame while frames actually arrived every
-  15.6 ms. Each frame drifted further behind its own `predictedDisplayTime`, the PC
-  compositor dropped it, and the encoder requested an IDR per drop: a 24 Mbit/s
-  configuration delivered 0.22 Mbit/s and the client never had enough video to blit, while
-  every tracking path looked healthy. Pacing now follows `advertised_refresh_rate()`, the
-  value the `XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB` announcement reports, so
-  shim, Monado's schedule and the encoder share one cadence. The feedback is imperfect by
-  construction: `measured_rate` is the achieved `xrEndFrame` cadence, so once pacing is the
-  binding constraint it can hold a rate a transient dip caused, and only recovers when
-  Wave's gating becomes the limit again.
+- **The pace interval must equal the announced rate, and the rate estimate must not
+  average itself.** `xrWaitFrame` used to pace on `WVR_GetRenderProps().refreshRate`
+  (75 Hz) while Wave gates the loop near 64 Hz, so predicted display times advanced
+  13.3 ms per frame while frames actually arrived every 15.6 ms. Each frame drifted
+  further behind its own `predictedDisplayTime`, the PC compositor dropped it, and the
+  encoder requested an IDR per drop: a 24 Mbit/s configuration delivered 0.22 Mbit/s
+  and the client never had enough video to blit, while every tracking path looked
+  healthy. Pacing now follows `advertised_refresh_rate()`, the value the
+  `XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB` announcement reports, so shim,
+  Monado's schedule and the encoder share one cadence.
+  That estimate (`capability_rate`) has to be a leaky high-water mark, not an average:
+  the pace it announces is what produces the next sample, so an EMA is self-referential
+  and one slow stretch (session setup, a decode hitch, a launcher overlay popping)
+  walks it down to the announcement's 10 Hz clamp and it cannot climb back - measured
+  on device as a session locked at 10.7Hz with the application submitting 10.6Hz. With
+  a best-rate-so-far estimate that leaks ~3Hz/s, the rate climbs 13.6→74.3Hz within a
+  second of frames, the application submits 74.3Hz, and the compositor's drop/IDR churn
+  stays at 4 events per 35 s instead of 152.
+  Note this fixes the *drops and keyframe churn*, not throughput: sustained new frames
+  are still a few per second because the API-25 CPU `YUV_420_888`→RGBA conversion costs
+  roughly 300 ms per frame, which is a client-side problem, not a pacing one.
 - **Client/server library versions.** The bundled `wvr_client.aar` is Wave **3.1.5**
   (`com.htc.vr.BuildConfig.VERSION_CODE=3001005`) while the headset's VR service may be
   **3.2.0** (`versionCode 3002000`). The runtime logs
