@@ -23,6 +23,9 @@
 #include "scenes/stream.h"
 #include "utils/named_thread.h"
 #include <android/hardware_buffer.h>
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
 #include <cassert>
 #include <chrono>
 #include <optional>
@@ -529,6 +532,95 @@ void decoder::create_sampler(const AHardwareBuffer_Desc & buffer_desc, vk::Andro
 	ycbcr_sampler = vk::raii::Sampler(device, sampler_info.get());
 }
 
+#ifdef __ARM_NEON
+	// Eight luma pixels per iteration of the API-25 colour conversion: the scalar loop
+	// needs about 30 cycles a pixel here, which is what caps an 832x896 eye near
+	// 25 frames/s. Same coefficients, same arithmetic shift and same clamp as the scalar
+	// path - the caller checks the two agree on the first frame and stays scalar if they
+	// ever differ. Returns how many leading pixels it wrote, always a multiple of eight,
+	// so whatever the width leaves over is left to the scalar loop.
+	static uint32_t convert_yuv420_neon_row(const uint8_t * src_y, const uint8_t * src_u, const uint8_t * src_v, uint8_t * out, uint32_t pixels, int chroma_pixel_stride, bool shared_chroma)
+	{
+		const int16x8_t bias = vdupq_n_s16(128);
+		const uint8x8_t opaque = vdup_n_u8(255);
+
+		// Clamp to a byte. The products need 32-bit lanes (1436 * 127 overflows int16),
+		// so narrow 32 -> 16 -> 8 once the value is already in range.
+		const auto narrow8 = [](int32x4_t lo, int32x4_t hi) {
+			const uint16x4_t l = vqmovn_s32(vminq_s32(vmaxq_s32(lo, vdupq_n_s32(0)), vdupq_n_s32(255)));
+			const uint16x4_t h = vqmovn_s32(vminq_s32(vmaxq_s32(hi, vdupq_n_s32(0)), vdupq_n_s32(255)));
+			return vmovn_u16(vcombine_u16(l, h));
+		};
+
+		uint32_t x = 0;
+		for (; x + 8 <= pixels; x += 8)
+		{
+			const int16x8_t Y = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src_y + x)));
+
+			// Eight luma pixels need the four chroma samples for x/2 wherever the codec
+			// put them. This device reports a chroma pixel stride of three, which is
+			// neither planar nor NV12; a table lookup gathers them in one instruction
+			// either way, and the first-frame comparison in the caller is what proves the
+			// gather agrees with the scalar indexing rather than my reading of it.
+			static const uint8x8_t gather_planar = {0, 0, 1, 1, 2, 2, 3, 3};
+			static const uint8x8_t gather_nv12_u = {0, 0, 2, 2, 4, 4, 6, 6};
+			static const uint8x8_t gather_nv12_v = {1, 1, 3, 3, 5, 5, 7, 7};
+			static const uint8x8_t gather_stride3 = {0, 0, 3, 3, 6, 6, 9, 9};
+
+			uint8x8_t chroma_u;
+			uint8x8_t chroma_v;
+			if (chroma_pixel_stride == 3)
+			{
+				// Samples sit at 0, 3, 6 and 9 of a twelve byte run, so the gather reaches
+				// across two eight byte registers. Sixteen bytes from a 1280 byte row
+				// cannot overrun the staging buffer.
+				const size_t chroma_x = (size_t)(x >> 1) * 3;
+				chroma_u = vtbl2_u8({vld1_u8(src_u + chroma_x), vld1_u8(src_u + chroma_x + 8)}, gather_stride3);
+				chroma_v = vtbl2_u8({vld1_u8(src_v + chroma_x), vld1_u8(src_v + chroma_x + 8)}, gather_stride3);
+			}
+			else if (shared_chroma)
+			{
+				// NV12: the eight bytes at x are exactly the pairs these pixels need.
+				const uint8x8_t pairs = vld1_u8(src_u + x);
+				chroma_u = vtbl1_u8(pairs, gather_nv12_u);
+				chroma_v = vtbl1_u8(pairs, gather_nv12_v);
+			}
+			else
+			{
+				// Planar: four consecutive samples per component, taken as a scalar word so
+				// the last group of a row cannot read past the plane.
+				uint32_t u4;
+				uint32_t v4;
+				memcpy(&u4, src_u + (x >> 1), sizeof(u4));
+				memcpy(&v4, src_v + (x >> 1), sizeof(v4));
+				chroma_u = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(u4)), gather_planar);
+				chroma_v = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(v4)), gather_planar);
+			}
+			const int16x8_t U = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_u)), bias);
+			const int16x8_t V = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_v)), bias);
+
+			const int32x4_t Yl = vmovl_s16(vget_low_s16(Y));
+			const int32x4_t Yh = vmovl_s16(vget_high_s16(Y));
+			const int32x4_t Ul = vmovl_s16(vget_low_s16(U));
+			const int32x4_t Uh = vmovl_s16(vget_high_s16(U));
+			const int32x4_t Vl = vmovl_s16(vget_low_s16(V));
+			const int32x4_t Vh = vmovl_s16(vget_high_s16(V));
+
+			const uint8x8_t R = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Vl, 1436), 10)),
+			        vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Vh, 1436), 10)));
+			const uint8x8_t G = narrow8(vsubq_s32(Yl, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Ul, 352), vmulq_n_s32(Vl, 731)), 10)),
+			        vsubq_s32(Yh, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Uh, 352), vmulq_n_s32(Vh, 731)), 10)));
+			const uint8x8_t B = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Ul, 1815), 10)),
+			        vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Uh, 1815), 10)));
+
+			// vk::Format::eB8G8R8A8Unorm is B, G, R, 255 in memory.
+			const uint8x8x4_t bgra = {B, G, R, opaque};
+			vst4_u8(out + x * 4, bgra);
+		}
+		return x;
+	}
+#endif
+
 std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AImage * image)
 {
 	std::unique_lock lock(hbm_mutex);
@@ -550,6 +642,10 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 #else
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunreachable-code"
+// The null dereference below is an argument inside a branch that can never be taken; it
+// exists only so this code typechecks against an NDK that lacks AImage_getHardwareBuffer,
+// and clang flags the reference binding regardless of the branch.
+#pragma clang diagnostic ignored "-Wnull-dereference"
 	if (false)
 	{
 		// API < 28: never taken, this only keeps the shared code below compiling when
@@ -724,6 +820,8 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		}
 
 		const auto profile_alloc_end = std::chrono::steady_clock::now();
+		auto profile_stage_end = profile_alloc_end;
+		auto profile_loop_end = profile_alloc_end;
 
 		// Convert from AImage planes to Vulkan image
 		uint8_t * dst = nullptr;
@@ -827,38 +925,68 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				check(AImage_getPlaneRowStride(image, 2, &v_row_stride), "AImage_getPlaneRowStride(2)");
 				check(AImage_getPlanePixelStride(image, 2, &v_pixel_stride), "AImage_getPlanePixelStride(2)");
 
-				// MediaCodec's output planes are not cached. The conversion below touches
-				// every pixel three times and each of those byte loads is a bus
-				// transaction: measured at ~640 ms for a single 832x896 frame on this
-				// device, which is the whole throughput ceiling of the CPU path (the
-				// pixel arithmetic and the image allocation are both under a millisecond).
-				// Copy each plane into cached staging once with wide loads and convert
-				// from there; the strides carry over unchanged.
-				const size_t chroma_rows = (height + 1) / 2;
-				const size_t y_bytes = std::min<size_t>((size_t)y_row_stride * height, y_data_length);
-				const size_t u_bytes = std::min<size_t>((size_t)u_row_stride * chroma_rows, u_data_length);
-				const size_t v_bytes = std::min<size_t>((size_t)v_row_stride * chroma_rows, v_data_length);
-				if (yuv_staging.size() < y_bytes + u_bytes + v_bytes)
-					yuv_staging.resize(y_bytes + u_bytes + v_bytes);
-				uint8_t * y_staged = yuv_staging.data();
-				uint8_t * u_staged = y_staged + y_bytes;
-				uint8_t * v_staged = u_staged + u_bytes;
-				memcpy(y_staged, y_data, y_bytes);
-				memcpy(u_staged, u_data, u_bytes);
-				memcpy(v_staged, v_data, v_bytes);
-				y_data = y_staged;
-				u_data = u_staged;
-				v_data = v_staged;
+				// The codec's planes are uncached. Reading them byte at a time measured
+				// ~640 ms for one 832x896 frame - the whole throughput ceiling of this
+				// path - and reading them with the vector path's 16-byte loads is still
+				// 87-117 ms, so wide loads do not rescue an uncached source. One memcpy per
+				// plane (~20 ms) pays the bus cost once into cached scratch, and the
+				// conversion then costs 4-8 ms; converting in place instead costs more than
+				// the copy it saves.
+#ifdef __ARM_NEON
+				thread_local bool neon_ok = true;
+				const bool shared_chroma = u_pixel_stride == 2 && v_pixel_stride == 2 && v_data == u_data + 1;
+				const bool planar = u_pixel_stride == 1 && v_pixel_stride == 1;
+				const bool stride3 = u_pixel_stride == 3 && v_pixel_stride == 3;
+				const bool vectorize = (shared_chroma || planar || stride3) && neon_ok;
+#else
+				const bool shared_chroma = false;
+				const bool vectorize = false;
+#endif
+				{
+					const size_t chroma_rows = (height + 1) / 2;
+					const size_t y_bytes = std::min<size_t>((size_t)y_row_stride * height, y_data_length);
+					const size_t u_bytes = std::min<size_t>((size_t)u_row_stride * chroma_rows, u_data_length);
+					const size_t v_bytes = std::min<size_t>((size_t)v_row_stride * chroma_rows, v_data_length);
+					if (yuv_staging.size() < y_bytes + u_bytes + v_bytes)
+						yuv_staging.resize(y_bytes + u_bytes + v_bytes);
+					uint8_t * y_staged = yuv_staging.data();
+					uint8_t * u_staged = y_staged + y_bytes;
+					uint8_t * v_staged = u_staged + u_bytes;
+					memcpy(y_staged, y_data, y_bytes);
+					memcpy(u_staged, u_data, u_bytes);
+					memcpy(v_staged, v_data, v_bytes);
+					y_data = y_staged;
+					u_data = u_staged;
+					v_data = v_staged;
+				}
+				profile_stage_end = std::chrono::steady_clock::now();
 
-				// BT.601 conversion in fixed point (coefficients scaled by 1024)
-				for (uint32_t y = 0; y < height; y++)
+				// Once per decoder thread: which plane layout this codec actually hands
+				// over, because that is what decides whether the vector path can run.
+				thread_local bool layout_logged = false;
+				if (!layout_logged)
+				{
+					layout_logged = true;
+					spdlog::info("Decoded YUV planes: row strides y {} u {} v {}, pixel strides u {} v {}, v {} bytes after u",
+					        y_row_stride,
+					        u_row_stride,
+					        v_row_stride,
+					        u_pixel_stride,
+					        v_pixel_stride,
+					        v_data - u_data);
+				}
+
+				// BT.601 conversion in fixed point (coefficients scaled by 1024), factored
+				// into a row helper so the vector path can own whole groups of eight
+				// pixels, this can finish each row, and the first-frame check below can run
+				// the same arithmetic into a reference buffer.
+				const auto scalar_row = [&](uint8_t * out, uint32_t y, uint32_t x_from)
 				{
 					const uint8_t * src_y = y_data + (size_t)y * y_row_stride;
 					const uint8_t * src_u = u_data + (size_t)(y >> 1) * u_row_stride;
 					const uint8_t * src_v = v_data + (size_t)(y >> 1) * v_row_stride;
-					uint8_t * out = dst + (size_t)y * dst_row_pitch;
 
-					for (uint32_t x = 0; x < width; x++)
+					for (uint32_t x = x_from; x < width; x++)
 					{
 						int Y = src_y[x];
 						int U = src_u[(x >> 1) * u_pixel_stride] - 128;
@@ -868,13 +996,71 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 						int G = Y - ((352 * U + 731 * V) >> 10);
 						int B = Y + ((1815 * U) >> 10);
 
-						out[0] = std::clamp(B, 0, 255);
-						out[1] = std::clamp(G, 0, 255);
-						out[2] = std::clamp(R, 0, 255);
-						out[3] = 255;
-						out += 4;
+						out[(size_t)x * 4 + 0] = std::clamp(B, 0, 255);
+						out[(size_t)x * 4 + 1] = std::clamp(G, 0, 255);
+						out[(size_t)x * 4 + 2] = std::clamp(R, 0, 255);
+						out[(size_t)x * 4 + 3] = 255;
 					}
+				};
+
+#ifdef __ARM_NEON
+				// Interleaved NV12 is what this codec delivers; any other layout stays
+				// scalar. The first frame on each decoder thread is converted twice, once
+				// per path: nobody can look at the pixels on this device, so the vector
+				// path earns its place by producing byte-identical output, and one
+				// differing byte demotes that thread to scalar for the whole session.
+				thread_local bool neon_checked = false;
+				const uint32_t vector_width = vectorize ? width & ~7u : 0;
+				if (vector_width != 0)
+					for (uint32_t y = 0; y < height; y++)
+						convert_yuv420_neon_row(y_data + (size_t)y * y_row_stride,
+						        u_data + (size_t)(y >> 1) * u_row_stride,
+						        v_data + (size_t)(y >> 1) * v_row_stride,
+						        dst + (size_t)y * dst_row_pitch,
+						        vector_width,
+						        u_pixel_stride,
+						        shared_chroma);
+
+				if (vector_width != 0 && !neon_checked)
+				{
+					neon_checked = true;
+					std::vector<uint8_t> reference((size_t)dst_row_pitch * height);
+					for (uint32_t y = 0; y < height; y++)
+						scalar_row(reference.data() + (size_t)y * dst_row_pitch, y, 0);
+
+					size_t differing = 0;
+					for (uint32_t y = 0; y < height; y++)
+					{
+						const uint8_t * vector_out = dst + (size_t)y * dst_row_pitch;
+						const uint8_t * scalar_out = reference.data() + (size_t)y * dst_row_pitch;
+						for (uint32_t i = 0; i < vector_width * 4; i++)
+							differing += vector_out[i] != scalar_out[i];
+					}
+
+					if (differing != 0)
+					{
+						spdlog::warn("NEON colour conversion differs from scalar on {} of {} bytes, staying scalar", differing, size_t(vector_width) * height * 4);
+						neon_ok = false;
+						for (uint32_t y = 0; y < height; y++)
+							scalar_row(dst + (size_t)y * dst_row_pitch, y, 0);
+					}
+					else
+						spdlog::info("NEON colour conversion matches scalar on {} pixels", size_t(vector_width) * height);
+
+					reference.clear();
+					reference.shrink_to_fit();
 				}
+
+				if (vector_width != 0 && neon_ok)
+				{
+					// Only the pixels a multiple of eight leaves over, per row.
+					for (uint32_t y = 0; y < height; y++)
+						scalar_row(dst + (size_t)y * dst_row_pitch, y, vector_width);
+					break;
+				}
+#endif
+				for (uint32_t y = 0; y < height; y++)
+					scalar_row(dst + (size_t)y * dst_row_pitch, y, 0);
 				break;
 			}
 			default: {
@@ -890,6 +1076,8 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				break;
 			}
 		}
+
+		profile_loop_end = std::chrono::steady_clock::now();
 
 		// The memory may be host-cached, so the written rows have to be published
 		// before the GPU samples them - vkUnmapMemory used to do this implicitly.
@@ -914,12 +1102,14 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		if ((map_profile_count++ % 20) == 0)
 		{
 			const auto profile_end = std::chrono::steady_clock::now();
-			spdlog::info("map_hardware_buffer #{}: {} ms to {} (pool {}), {} ms to convert and flush",
+			spdlog::info("map_hardware_buffer #{}: {} ms to {} (pool {}), {} ms staging copy, {} ms convert, {} ms flush",
 			        map_profile_count,
 			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_alloc_end - profile_start).count(),
 			        profile_reused ? "reuse a pooled image" : "allocate an image",
 			        linear_pool.size(),
-			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_end - profile_alloc_end).count());
+			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_stage_end - profile_alloc_end).count(),
+			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_loop_end - profile_stage_end).count(),
+			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_end - profile_loop_end).count());
 		}
 
 		return handle;

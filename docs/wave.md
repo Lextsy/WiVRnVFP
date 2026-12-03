@@ -373,16 +373,28 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   per eye at that stream size.
 - **The CPU colour conversion was reading the codec's planes byte by byte.** On API < 26 the
   client converts YUV to RGBA itself, and `AImage_getPlaneData` hands out MediaCodec's own
-  buffers, which are **not cached**: the conversion touches every pixel three times and each
-  of those byte loads is a bus transaction. Measured at 832x896 on this device, one frame
-  spent **640-770 ms** inside `decoder::map_hardware_buffer` - while allocating the image cost
-  **0 ms** and the fixed-point BT.601 arithmetic under a millisecond, so essentially all of it
-  was uncached reads. Copying the three planes into one cached scratch buffer (`yuv_staging`)
-  and converting from there brought the same frame to **32-104 ms**, decoded delivery per eye
-  from ~1.7/s to **16.5/s** (37-57 ms between frames), and the frame age at blit from a
-  ~356 ms median to **36 ms** (p90 129 ms, minimum 0). Two decoder threads at ~40 ms per frame
-  now cap this path near 25 frames/s per eye; going further means vectorising the conversion or
-  handing it to the GPU, not touching the codec, the driver or the pool.
+  buffers, which are **not cached**: the conversion touched every pixel three times and each
+  of those byte loads is a bus transaction. Measured at 832x896 on this device a frame spent
+  **640-770 ms** inside `decoder::map_hardware_buffer`, while allocating the image cost
+  **0 ms** and the fixed-point BT.601 arithmetic under a millisecond - essentially all of it
+  was uncached reads, which is why no amount of pooling moved the throughput. One `memcpy` per
+  plane into cached scratch (`yuv_staging`) pays that bus cost once for about 20 ms and the
+  conversion then reads ordinary cached memory. Skipping the copy and converting straight out
+  of the planes is *worse* even when the loads are 16-byte NEON vectors - 87-117 ms a frame -
+  so the copy is not an optimisation to revisit later, it is what makes the source affordable.
+- **The conversion is vectorised, and this codec's chroma is neither planar nor NV12.**
+  `AImage` reports chroma with a **pixel stride of three** and V in its own plane, a layout no
+  standard YUV routine handles. `convert_yuv420_neon_row` gathers the four samples that eight
+  luma pixels need with a single `vtbl2` table lookup, and the client logs the geometry it was
+  actually handed (`Decoded YUV planes: ...`) because that geometry decides whether the vector
+  path runs at all - the first two attempts silently did nothing. Since nobody can look at the
+  pixels over adb, the first frame on each decoder thread is converted twice and the outputs
+  compared byte for byte; one differing byte logs a warning and pins that thread to the scalar
+  path for the rest of the session. It reports `NEON colour conversion matches scalar on
+  745472 pixels`. A frame now costs ~20 ms to copy plus **4-12 ms** to convert, each eye
+  decodes at **~31 frames/s** instead of ~1.7, and the frame age at blit has a **22 ms** median
+  (p90 57 ms, maximum 91) against a 356 ms median before. What is left per frame is the
+  uncached copy, not the arithmetic; only moving colour conversion to the GPU goes past that.
 - **Decoder image pooling is worth keeping but was not the throughput fix.**
   `map_hardware_buffer` keeps a bounded pool (`linear_pool`, capped at `linear_pool_max`) of
   keep-mapped linear staging images and recycles one once nothing refers to it
