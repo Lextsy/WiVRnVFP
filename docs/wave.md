@@ -228,6 +228,22 @@ the headset is up is the expected state, not a failure. The app enables
 `XR_FB_display_refresh_rate` and calls `xrRequestDisplayRefreshRateFB(session, 75.0f)` —
 the server drives the display from the **application's** requested rate.
 
+**After the headset reconnects, restart the application too.** The driver registers its
+HMD device when a client connects, and a session created against an earlier connection's
+device keeps that (stale) one: `xrLocateViews` then hands back invalid views forever, even
+while the live connection's poses are valid. The signature is a driver that answers
+`get_view_poses` exactly once (with relation flags `0`) while its `view_list` keeps
+receiving tracking - the app and the client are wired to different device instances. A
+`view flags 0` reading is also what the client's own `XrViewState` bug used to produce (see
+[Runtime behaviour and known limits](#runtime-behaviour-and-known-limits)), so check both.
+
+`xrapp` takes its reference space from `XRAPP_SPACE=stage|local` (default STAGE, like a
+room-scale app) and recreates it as LOCAL after 60 frames without a valid view, because a
+session with no stage transform reports invalid views, which is otherwise
+indistinguishable from a dead stream. With the pipeline healthy on this rig `xrapp`
+submits at 65.9 Hz, the shim measures 63.8 Hz, and the session holds indefinitely with
+zero `Stream stalled` lines.
+
 # Frame-rate control
 
 The server paces and encodes at the refresh rate the headset advertises
@@ -286,9 +302,32 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   `adb shell "cat /storage/emulated/0/Android/data/org.meumeu.wivrn.local/files/wivrn.log"`.
   The throttled markers that prove video is arriving: `Stream blit #`, `scene gpu time`,
   `render_overlay: mask`, `lobby head`; a session that stalls logs `Stream stalled`.
-- WiVRn's server has **no per-frame encoder logging** at any level. Whether video is
-  flowing is measured on the wire, not in the log: capture with
-  `tcpdump -i <if> -s 0 -w out.pcap 'port 9757'` and sum the packet lengths per direction.
+- Whether video is flowing is measured **on the wire**, not in the headset log. The socket
+  counters need no privileges and answer per direction:
+
+  ```sh
+  grab() { ss -tin sport = :9757 | grep -oE "bytes_acked:[0-9]+|bytes_received:[0-9]+"; }
+  a=$(grab); sleep 6; b=$(grab); # diff over 6 s: bytes_acked is server -> headset
+  ```
+
+  A healthy session moves megabytes per second downstream (`bytes_acked`); the configured
+  bitrate divided by eight is the target. Tens of kilobytes per second out and ~80 KiB/s in
+  means the server is compositing nothing while poses flow fine. `tcpdump` works too but
+  needs `CAP_NET_RAW`, so it silently yields nothing when unprivileged.
+- Do **not** read the headset's `OMX-VDEC-1080P: [Vidc_PNP]video playback fps:66` logcat
+  lines as proof that WiVRn's stream is decoding: the Wave launcher
+  (`com.htc.mobilevr.launcher`) decodes its own video at panel rate, on two instances,
+  exactly like a stereo WiVRn pair would. WiVRn's own markers are only in the app's file
+  log (`Stream blit #`, `Failed to find a common frame`, `Stream stalled`), and HTC's
+  mlogger suppresses app-side logcat, so `adb logcat | grep blit` is always empty.
+- With `XRT_LOG=D` the server does log composition and encoder health, and these three
+  lines appearing together mean "the compositor is dropping every frame":
+  `Frame late by 11.30ms!` (comp_multi's `log_frame_time_diff`), `Dropping old missed frame
+  in favour for completed new frame` (`wait_for_scheduled_free`), and `[reset] IDR handler
+  reset` / `IDR frame needed` / `IDR frame received, stream N` churn (~150 IDR events in
+  35 s). The stream then never gets past keyframes and the wire drops to a fraction of the
+  configured bitrate. The cause is the frame cadence, not the encoder; see the pacing entry
+  in [Runtime behaviour and known limits](#runtime-behaviour-and-known-limits).
 - A debuggable build runs under CheckJNI, so a leaked JNI local reference is fatal rather
   than merely wasteful: `JNI ERROR (app bug): local reference table overflow (max=512)` in
   the `WVR_Render` thread aborts about a second after the first frames, and because the
@@ -312,7 +351,10 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   68 misses/s against a 65-75 Hz render loop - essentially every frame misses. At that rate
   four log lines per frame on the render thread cost more than the frame they describe, so
   it is logged once per 60 misses with the running count
-  (`scenes::stream::common_frame_misses`).
+  (`scenes::stream::common_frame_misses`). Both that and `Stream blit #` are throttled to
+  one line per 60 events, so a session that logs neither has simply produced fewer than 60
+  events - read a zero count as a throughput verdict only after the socket counters show
+  the stream actually moving at its configured bitrate.
 - Measured baselines, same rig, after the JNI fixes with `xrapp` attached: pairing through
   `wivrn+tcp://:PIN@host` reaches `XR_SESSION_STATE_FOCUSED` and logs `Using pin`, then
   `Created MediaCodec decoder for video/hevc` three times (832x896, 832x896, 832x448 at
@@ -353,6 +395,18 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   still measures 65-75 Hz, so the wait costs nothing.
 - **Frame pacing** comes from polling `WVR_GetAvailableTextureIndex` in
   `xrAcquireSwapchainImage`; it is the only pacing source the shim has.
+- **The pace interval must equal the announced rate.** `xrWaitFrame` used to pace on
+  `WVR_GetRenderProps().refreshRate` (75 Hz) while Wave gates the loop near 64 Hz, so
+  predicted display times advanced 13.3 ms per frame while frames actually arrived every
+  15.6 ms. Each frame drifted further behind its own `predictedDisplayTime`, the PC
+  compositor dropped it, and the encoder requested an IDR per drop: a 24 Mbit/s
+  configuration delivered 0.22 Mbit/s and the client never had enough video to blit, while
+  every tracking path looked healthy. Pacing now follows `advertised_refresh_rate()`, the
+  value the `XR_TYPE_EVENT_DATA_DISPLAY_REFRESH_RATE_CHANGED_FB` announcement reports, so
+  shim, Monado's schedule and the encoder share one cadence. The feedback is imperfect by
+  construction: `measured_rate` is the achieved `xrEndFrame` cadence, so once pacing is the
+  binding constraint it can hold a rate a transient dip caused, and only recovers when
+  Wave's gating becomes the limit again.
 - **Client/server library versions.** The bundled `wvr_client.aar` is Wave **3.1.5**
   (`com.htc.vr.BuildConfig.VERSION_CODE=3001005`) while the headset's VR service may be
   **3.2.0** (`versionCode 3002000`). The runtime logs
