@@ -222,6 +222,33 @@ struct type_map<int>
 template <typename T>
 using type_map_t = type_map<T>::type;
 
+// References created during a JNI call (the class from GetObjectClass, the object
+// returned by Call*Method, strings) belong to the current native frame. A thread that
+// never returns to Java - a render loop - never unwinds that frame, so 512 of them abort
+// the process with "JNI ERROR (app bug): local reference table overflow (max=512)".
+// Pushing a frame around each call releases them.
+struct local_frame
+{
+	explicit local_frame(int capacity = 16)
+	{
+		jni_thread::env().PushLocalFrame(capacity);
+	}
+	local_frame(const local_frame &) = delete;
+	local_frame & operator=(const local_frame &) = delete;
+	~local_frame()
+	{
+		jni_thread::env().PopLocalFrame(nullptr);
+	}
+};
+
+// Marks a global reference that the wrapper is meant to adopt instead of creating its
+// own: the producer has already globalised a local and released it, so the wrapper must
+// not NewGlobalRef a second time (that would leak one global per construction).
+struct adopted_global
+{
+	jobject ref;
+};
+
 void handle_java_exception();
 
 } // namespace details
@@ -239,14 +266,21 @@ struct klass
 	klass(T & instance)
 	{
 		auto & env = jni_thread::env();
-		self.reset((jclass)env.NewGlobalRef(env.GetObjectClass(instance)));
+		jclass local = env.GetObjectClass(instance);
+		self.reset((jclass)env.NewGlobalRef(local));
+		// GetObjectClass returns a local reference: on a thread that never returns to
+		// Java (the render loop) locals are never freed implicitly, and 512 of them
+		// abort the process with "local reference table overflow".
+		env.DeleteLocalRef(local);
 		assert(self.get());
 	}
 
 	klass(const char * name)
 	{
 		auto & env = jni_thread::env();
-		self.reset((jclass)env.NewGlobalRef(env.FindClass(name)));
+		jclass local = env.FindClass(name);
+		self.reset((jclass)env.NewGlobalRef(local));
+		env.DeleteLocalRef(local);
 		assert(self.get());
 	}
 
@@ -254,6 +288,7 @@ struct klass
 	T field(const std::string & name)
 	{
 		auto & env = jni_thread::env();
+		details::local_frame frame;
 		jfieldID id = env.GetStaticFieldID(*this, name.c_str(), T::type().c_str());
 		return T((env.*T::static_field)(*this, id));
 	}
@@ -263,6 +298,7 @@ struct klass
 	{
 		using R1 = details::type_map_t<R>;
 		auto & env = jni_thread::env();
+		details::local_frame frame;
 		std::string signature = "(" + details::build_type(args...) + ")" + R1::type();
 		auto method_id = env.GetStaticMethodID(self.get(), method, signature.c_str());
 		assert(method_id);
@@ -333,8 +369,17 @@ struct object
 	object(jobject o)
 	{
 		auto & env = jni_thread::env();
+		// o may be a local reference (FindClass/NewObject/Call*Method) or an existing
+		// global one (application::activity()), so it is not deleted here; callers that
+		// hand over a local they own get it released by the local_frame in call().
 		if (o)
 			self.reset(env.NewGlobalRef(o));
+	}
+
+	object(details::adopted_global g)
+	{
+		if (g.ref)
+			self.reset(g.ref);
 	}
 
 	template <typename R, typename... Args>
@@ -342,6 +387,7 @@ struct object
 	{
 		using R1 = details::type_map_t<R>;
 		auto & env = jni_thread::env();
+		details::local_frame frame;
 		std::string signature = "(" + details::build_type(args...) + ")" + R1::type();
 		auto method_id = env.GetMethodID(klass(), method, signature.c_str());
 		assert(method_id);
@@ -367,6 +413,7 @@ struct object
 	{
 		using R1 = details::type_map_t<R>;
 		auto & env = jni_thread::env();
+		details::local_frame frame;
 		assert(method_id);
 		auto handles = details::handle(std::forward<Args>(args)...);
 		return R(std::apply([&](auto &... t) {
@@ -413,6 +460,7 @@ template <details::string_literal Type, typename... Args>
 static object<Type> new_object(Args &&... args)
 {
 	auto & env = jni_thread::env();
+	details::local_frame frame;
 	auto klass = jni::klass(Type.value);
 	std::string signature = "(" + details::build_type(args...) + ")V";
 	auto method_id = env.GetMethodID(klass, "<init>", signature.c_str());
@@ -439,8 +487,19 @@ struct string : public string_t
 		return (jstring)self.get();
 	}
 
+	// NewStringUTF hands out a local reference: globalise it and release it, otherwise
+	// every string built on a thread that never returns to Java leaks one.
+	static jobject global_string(const char * str)
+	{
+		auto & env = jni_thread::env();
+		jstring local = env.NewStringUTF(str);
+		jobject global = local ? env.NewGlobalRef(local) : nullptr;
+		env.DeleteLocalRef(local);
+		return global;
+	}
+
 	string(const char * str) :
-	        string_t(jni_thread::env().NewStringUTF(str)) {}
+	        string_t(details::adopted_global{global_string(str)}) {}
 	string(jobject j) :
 	        string_t(j) {}
 
@@ -486,6 +545,7 @@ struct array
 
 	auto operator[](size_t index) const
 	{
+		details::local_frame frame;
 		return T(jni_thread::env().GetObjectArrayElement(self.get(), jsize(index)));
 	}
 

@@ -546,10 +546,11 @@ XrResult get_input_source_localized_name(XrSession handle, const XrInputSourceLo
 	else if (path.find("right") != std::string_view::npos)
 		name = "Right controller";
 
-	*count = static_cast<uint32_t>(name.size());
-	if (capacity == 0)
+	// Terminator counts, see path_to_string.
+	*count = static_cast<uint32_t>(name.size()) + 1;
+	if (capacity == 0 or buffer == nullptr)
 		return XR_SUCCESS;
-	if (capacity <= name.size())
+	if (capacity < *count)
 		return XR_ERROR_SIZE_INSUFFICIENT;
 	std::memcpy(buffer, name.data(), name.size());
 	buffer[name.size()] = '\0';

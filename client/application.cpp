@@ -1813,6 +1813,12 @@ void application::run()
 
 	while (!is_exit_requested())
 	{
+		// References created by JNI during a frame (class refs, strings, objects) belong
+		// to this thread's current local frame, and that frame only unwinds when native
+		// code returns to Java - which never happens on the render thread. Scope one
+		// frame per iteration so no per-frame call can accumulate the 512 locals that
+		// make ART abort the process.
+		jni::details::local_frame frame(64);
 		try
 		{
 			loop();

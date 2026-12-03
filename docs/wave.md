@@ -74,9 +74,9 @@ The server listens on **TCP and UDP 9757**. The headset pairs once, then reconne
 automatically:
 
 ```bash
-# First pairing: the PIN goes in the URI userinfo...
+# First pairing: the PIN is the URI *password*, so the colon before it is required...
 adb shell am start -a android.intent.action.VIEW -c com.htc.intent.category.VRAPP \
-  -d 'wivrn+tcp://123456@192.168.1.10' \
+  -d 'wivrn+tcp://:123456@192.168.1.10' \
   -n org.meumeu.wivrn.local/org.meumeu.wivrn.MainActivity
 
 # ... or in a `pin=` query parameter (accepted by `application::set_server_uri`)
@@ -89,6 +89,13 @@ adb shell am start -a android.intent.action.VIEW -c com.htc.intent.category.VRAP
   -d 'wivrn+tcp://192.168.1.10' \
   -n org.meumeu.wivrn.local/org.meumeu.wivrn.MainActivity
 ```
+
+`wivrn+tcp://123456@host` (userinfo without the colon) puts the PIN in the URI **username**,
+while `application::set_server_uri` reads `password()`: the PIN arrives empty, the client
+sits in the `pin_enter` wait with the control socket ESTABLISHED, and the server logs
+nothing - indistinguishable from a firewalled port until you check `netstat -tn` on the
+headset. The PC dashboard builds `wivrn+tcp://:123456@…` with the leading colon for exactly
+this reason (`dashboard/adb.cpp`).
 
 A cold start **without** a URI opens the lobby and never dials: the URI is the only
 trigger the launch path has. A URI connect is **not** written to the client config
@@ -161,6 +168,10 @@ Host-side requirements this device depends on:
   headset stays in the lobby.
 - TCP **and** UDP 9757 reachable. Pairing keys live in `~/.config/wivrn/known_keys.json`;
   deleting an entry forces a re-pair.
+- A host firewall with a default-deny input policy drops the headset's SYNs while still
+  answering ping: the client logs `Connection to <host>` and then nothing, the server logs
+  nothing at all, and `nc -z` from the headset times out. On ufw:
+  `sudo ufw allow from 192.168.1.0/24 to any port 9757 proto tcp` (and `proto udp`).
 - mDNS may be dead on the LAN (UDP 5353 firewalled, an AP that does not flood multicast
   between Ethernet and Wi-Fi) while direct TCP works; test with `avahi-browse _wivrn._tcp`
   from a wireless device.
@@ -177,13 +188,31 @@ composited frames. With no application attached, Monado's main loop runs, the co
 renders nothing, and the wire to the headset carries only control traffic (tens of
 kilobytes per minute, not the megabytes a video stream needs).
 
-`xrapp` is a minimal raw-Vulkan OpenXR app that renders red (left) / green (right) eye
-views. Build it on the server host:
+`xrapp` (`tools/xrapp.cpp`) is a minimal raw-Vulkan OpenXR app that renders red (left) /
+green (right) eye views. Build it on the server host against the system OpenXR loader
+(Arch: `openxr`, `vulkan-headers`, `vulkan-icd-loader`):
 
 ```bash
 g++ -std=c++20 -O1 -DXR_USE_GRAPHICS_API_VULKAN -DXR_EXTENSION_PROTOTYPES \
-    xrapp.cpp -o xrapp -lopenxr_loader -lvulkan
+    tools/xrapp.cpp -o xrapp -lopenxr_loader -lvulkan
 ```
+
+The loader exports only core entry points, so the app pulls the Vulkan binding and
+`XR_FB_display_refresh_rate` functions from `xrGetInstanceProcAddr`; requesting a link
+against `xrGetVulkanGraphicsDevice2KHR` fails at link time by design.
+
+Driving the Vulkan binding through this Monado rev needs the calls in this order, and a
+missing one is not obvious from the error:
+
+- `xrGetVulkanGraphicsRequirements2KHR(instance, system, &requirements)` first: Monado
+  records the system's `vkGetInstanceProcAddr` there, so without it
+  `xrGetVulkanGraphicsDevice2KHR` fails with
+  `XR_ERROR_VALIDATION_FAILURE: sys->vk_get_instance_proc_addr == NULL`.
+- The `VkInstance` must come from `xrCreateVulkanInstanceKHR`. A `vkCreateInstance` the
+  runtime never sees leaves the same call failing the same way.
+- `xrEndFrame(session, NULL)` to skip a frame is rejected here (`xrEndFrame(frameEndInfo ==
+  NULL)`); end the frame with a zero-length layer list instead. `XrViewLocateInfo::space`
+  has to be a real reference space, `xrLocateViews` does not default it.
 
 Run it with the runtime json exported — the loader's `active_runtime.json` lookup does not
 find the WiVRn driver:
@@ -192,10 +221,12 @@ find the WiVRn driver:
 XR_RUNTIME_JSON=~/wivrn-src/build-server/openxr_wivrn-dev.json ./xrapp
 ```
 
-Start the server **first**, then `xrapp`, then connect the headset: `xrGetSystem` blocks
-until a headset system exists. The app must enable `XR_FB_display_refresh_rate` and call
-`xrRequestDisplayRefreshRateFB(session, 75.0f)` — the server drives the display from the
-**application's** requested rate.
+Start the server **first**, then `xrapp`, then connect the headset. The WiVRn driver is a
+Monado IPC client, and the server spawns that compositor only when a headset connects:
+`xrCreateInstance` (not just `xrGetSystem`) blocks until then, so a silent `xrapp` before
+the headset is up is the expected state, not a failure. The app enables
+`XR_FB_display_refresh_rate` and calls `xrRequestDisplayRefreshRateFB(session, 75.0f)` —
+the server drives the display from the **application's** requested rate.
 
 # Frame-rate control
 
@@ -218,8 +249,10 @@ connection. `xrGetDisplayRefreshRateFB` returns the last announced (measured) ra
 the panel). Frame pacing stays on the panel rate; only the server's encoder follows the
 announced rate.
 
-The other levers on the sustained rate live in the client's settings page, which is a quad
-layer and therefore invisible on Wave, so edit the file directly:
+The other levers on the sustained rate live in the client's settings page, which is usable
+on Wave (the GUI is composited into the projection image, see
+[Runtime behaviour and known limits](#runtime-behaviour-and-known-limits)); the file can
+also be edited directly:
 
 ```sh
 adb shell run-as org.meumeu.wivrn.local cat files/client.json
@@ -256,6 +289,36 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
 - WiVRn's server has **no per-frame encoder logging** at any level. Whether video is
   flowing is measured on the wire, not in the log: capture with
   `tcpdump -i <if> -s 0 -w out.pcap 'port 9757'` and sum the packet lengths per direction.
+- A debuggable build runs under CheckJNI, so a leaked JNI local reference is fatal rather
+  than merely wasteful: `JNI ERROR (app bug): local reference table overflow (max=512)` in
+  the `WVR_Render` thread aborts about a second after the first frames, and because the
+  client log simply stops it reads as a dropped connection or a Wave teardown. Any
+  per-frame JNI call leaks (a thread that never returns to Java never unwinds its local
+  frame), which the lobby top bar did through `check_permission`. `jni::local_frame`
+  (`client/android/jnipp.h`) scopes one JNI local frame per call and `klass` releases the
+  class reference it globalises; the permission cache is keyed by string content so the
+  GUI stops calling into Java every frame.
+- **The alpha decoder is idle unless the application asks for alpha blending.** The client
+  always creates three decoders (left, right, alpha), but the server only encodes stream 2
+  when the composed frame's environment blend mode is `XRT_BLEND_MODE_ALPHA_BLEND`
+  (`server/compositor/compositor.cpp`). Against an opaque application the third decoder never
+  receives a frame, and the encoder table prints `bitrate: 0Mbit/s` for the half-height
+  stream because the alpha weight is 5 % of the configured bitrate
+  (`passthrough_bitrate_factor` in `server/encoder/encoder_settings.cpp`). Neither is a
+  fault; do not debug them as a missing stream.
+- `Failed to find a common frame for all decoders` is the throughput signal for the API-25
+  CPU blit path, not a protocol error: the two **eye** decoders hold no frame index in
+  common, so decoded video is arriving much slower than the server encodes it. At these
+  rates it is true almost every frame, so it is logged once per 60 misses with the running
+  count (`scenes::stream::common_frame_misses`); four log lines per frame on the render
+  thread cost more than the frame they describe.
+- Measured baselines, same rig, after the JNI fixes with `xrapp` attached: pairing through
+  `wivrn+tcp://:PIN@host` reaches `XR_SESSION_STATE_FOCUSED` and logs `Using pin`, then
+  `Created MediaCodec decoder for video/hevc` three times (832x896, 832x896, 832x448 at
+  24 Mbit/s). The lobby sustains 66-75 Hz `xrEndFrame` and `Stream blit #` runs continuously
+  with frame ages of 60-245 ms; `Stream stalled` marks a frame older than 1 s. What the
+  throttled common-frame counter shows is the real ceiling: a few decoded frames per second
+  per eye at that stream size.
 - Measured baselines on a Vive Focus Plus against a GTX 1050 Ti server, static OpenXR
   scene, 3 streams at 896x960, 60 s capture window: server to headset 60-100 KB,
   headset to server 250 KB (pose and IMU), client `xrEndFrame` rate 19 Hz, Wave
@@ -265,16 +328,28 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
 
 # Runtime behaviour and known limits
 
-- **Layer types.** Wave composites eye textures only. WiVRn renders its GUI (and 3D model
-  previews) into OpenXR **quad layers** (`XR_TYPE_COMPOSITION_LAYER_QUAD`, type 36); Wave
-  has no path for them, so `xrEndFrame` drops every non-projection layer and logs
-  `dropping composition layer of type 36` once. The GUI is not visible on this device.
+- **Layer types.** Wave composites eye textures only, so `xrEndFrame` drops every
+  non-projection layer and logs `dropping composition layer of type 36` once. Under
+  `WIVRN_WAVE_RUNTIME` the GUI is not one of them: the lobby and stream scenes draw the
+  imgui canvas into the projection image themselves (`scene::render_gui` with
+  `shaders/imgui_gui.glsl`), and the controller rays with it (`scene::render_overlay`), so
+  the settings page is reachable in the headset. Any quad layer that still reaches
+  `xrEndFrame` is dropped.
 - **Swapchains Wave never composites.** A Wave texture queue only rotates for the queues
   Wave composites, so a quad-layer swapchain's queue stops yielding textures after the
   first one. `xrAcquireSwapchainImage` detects this (`submitted_to_wave` is set only for
   swapchains that `xrEndFrame` submits) and renders the swapchain locally, handing out
   images round-robin, instead of stalling the frame loop on a queue that never rotates.
   Presentation resumes automatically if Wave starts yielding again.
+- **The two eye queues drift out of phase.** `xrAcquireSwapchainImage` checks that every
+  array element of the eye swapchain offers the same Wave texture index and warns
+  `WaveVR: eye 1 offers texture 2, expected 0`. On a live stream that warning fires about 35
+  times a second - the queues agree almost never. An OpenXR array swapchain has one acquired
+  index for both eyes, so the shim renders both eyes at eye 0's index while Wave samples eye
+  1's own available slot, and the right eye is submitted into a slot the compositor is not
+  reading. Nothing re-synchronises the queues; the options are waiting for the indices to
+  agree (costs frames) or submitting each eye at its own index (the projection-layer submit
+  has to carry per-eye texture indices).
 - **Frame pacing** comes from polling `WVR_GetAvailableTextureIndex` in
   `xrAcquireSwapchainImage`; it is the only pacing source the shim has.
 - **Client/server library versions.** The bundled `wvr_client.aar` is Wave **3.1.5**

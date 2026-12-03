@@ -211,12 +211,15 @@ XrResult path_to_string(XrInstance handle, XrPath path, uint32_t capacity, uint3
 		return XR_ERROR_HANDLE_INVALID;
 
 	std::string_view value = path_registry::instance().get(path);
-	*count = static_cast<uint32_t>(value.size());
+	// OpenXR's string idiom counts the terminating null: the capacity probe must
+	// report size+1, or a caller that allocates what it was told to gets
+	// XR_ERROR_SIZE_INSUFFICIENT on the real call.
+	*count = static_cast<uint32_t>(value.size()) + 1;
 
 	if (capacity == 0 or buffer == nullptr)
 		return XR_SUCCESS;
 
-	if (capacity <= value.size())
+	if (capacity < *count)
 		return XR_ERROR_SIZE_INSUFFICIENT;
 
 	std::memcpy(buffer, value.data(), value.size());

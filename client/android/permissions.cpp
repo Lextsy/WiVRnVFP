@@ -41,11 +41,14 @@ bool check_permission(const char * permission)
 	if (not permission)
 		return true;
 
-	// Cache positive results to avoid useless jni calls
-	static std::set<const char *> permissions;
+	// Cache positive results to avoid useless jni calls. Keyed by content, not by the
+	// const char * handed in: callers pass temporaries (top_bar items rebuild their
+	// permission name every frame) and pointer comparison both misses and collides.
+	static std::set<std::string> permissions;
 	static std::mutex mutex;
 	std::lock_guard lock(mutex);
-	if (permissions.contains(permission))
+	std::string permission_name(permission);
+	if (permissions.contains(permission_name))
 		return true;
 
 	jni::object<""> act(application::activity());
@@ -55,7 +58,7 @@ bool check_permission(const char * permission)
 	jni::string jpermission(permission);
 	bool res = check_permission(ctx, jpermission);
 	if (res)
-		permissions.insert(permission);
+		permissions.insert(std::move(permission_name));
 	return res;
 }
 

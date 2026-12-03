@@ -171,6 +171,7 @@ private:
 
 	// Render-thread counter for the throttled blit diagnostic in render().
 	uint64_t blit_counter = 0;
+	uint64_t common_frame_misses = 0;
 
 	thread_safe<std::queue<std::string>> stream_error_queue;
 

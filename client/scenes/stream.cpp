@@ -714,18 +714,27 @@ std::array<std::shared_ptr<shard_accumulator::blit_handle>, 3> scenes::stream::c
 	}
 	else
 	{
-		spdlog::warn("Failed to find a common frame for all decoders, dumping available frames per decoder");
-		for (const auto & decoder: decoders)
+		// When the headset decodes slower than the server encodes, most frames have
+		// no index in common with the other eyes and this is true nearly every frame.
+		// Four log lines per frame costs more than the frame it describes, so dump
+		// once per 60 misses and report how many were skipped.
+		if (common_frame_misses++ % 60 == 0)
 		{
-			std::string frames;
-			for (const auto & frame: decoder.latest_frames)
+			spdlog::warn(
+			        "Failed to find a common frame for all decoders ({} so far), dumping available frames per decoder",
+			        common_frame_misses);
+			for (const auto & decoder: decoders)
 			{
-				if (frame)
-					frames += " " + std::to_string(frame->feedback.frame_index);
-				else
-					frames += " -";
+				std::string frames;
+				for (const auto & frame: decoder.latest_frames)
+				{
+					if (frame)
+						frames += " " + std::to_string(frame->feedback.frame_index);
+					else
+						frames += " -";
+				}
+				spdlog::warn(frames);
 			}
-			spdlog::warn(frames);
 		}
 
 		for (auto [i, decoder]: utils::enumerate(decoders))

@@ -80,9 +80,10 @@ Review and accept the licenses with
 sdkmanager --sdk_root="${HOME}/Android" --licenses
 ```
 
-Install the correct cmake version with
+Install the cmake version the Gradle build pins (`externalNativeBuild.cmake.version` in
+`build.gradle`, currently 4.1.2 — AGP refuses to run the native build with any other) with
 ```bash
-sdkmanager --install "cmake;3.31.5"
+sdkmanager --install "cmake;4.1.2"
 ```
 
 #### Apk signing
