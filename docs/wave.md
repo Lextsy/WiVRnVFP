@@ -362,8 +362,11 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   it is logged once per 60 misses with the running count
   (`scenes::stream::common_frame_misses`). Both that and `Stream blit #` are throttled to
   one line per 60 events, so a session that logs neither has simply produced fewer than 60
-  events - read a zero count as a throughput verdict only after the socket counters show
-  the stream actually moving at its configured bitrate.
+  events - read a zero count as a throughput verdict only after the socket counters show the
+  stream actually moving. Do not read those counters as a *frame rate*: with a static test
+  scene the encoder's P-frames are about a kilobyte, so 60 decoded frames per second measured
+  0.49 Mbit/s summed over every interface on the PC. The frame rate is the `Decoded frame
+  profile` gap, never the bitrate.
 - Measured baselines, same rig, after the JNI fixes with `xrapp` attached: pairing through
   `wivrn+tcp://:PIN@host` reaches `XR_SESSION_STATE_FOCUSED` and logs `Using pin`, then
   `Created MediaCodec decoder for video/hevc` three times (832x896, 832x896, 832x448 at
@@ -395,6 +398,11 @@ adb shell run-as org.meumeu.wivrn.local sh -c \
   decodes at **~31 frames/s** instead of ~1.7, and the frame age at blit has a **22 ms** median
   (p90 57 ms, maximum 91) against a 356 ms median before. What is left per frame is the
   uncached copy, not the arithmetic; only moving colour conversion to the GPU goes past that.
+  That copy is itself a floor: CPU reads of the codec's buffer run at about **100 MB/s** no
+  matter the volume - copying 1.86 MB (just the used span of each padded row) measured the
+  same 19-20 ms as copying 2.29 MB - so it is a per-access limit, not something to shave by
+  being cleverer about the copy. It shrinks only with a smaller decoded picture or by not
+  reading it on the CPU.
 - **Decoder image pooling is worth keeping but was not the throughput fix.**
   `map_hardware_buffer` keeps a bounded pool (`linear_pool`, capped at `linear_pool_max`) of
   keep-mapped linear staging images and recycles one once nothing refers to it

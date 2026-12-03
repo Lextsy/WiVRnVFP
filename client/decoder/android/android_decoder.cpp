@@ -942,6 +942,7 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				const bool shared_chroma = false;
 				const bool vectorize = false;
 #endif
+				size_t staged_bytes = 0;
 				{
 					const size_t chroma_rows = (height + 1) / 2;
 					const size_t y_bytes = std::min<size_t>((size_t)y_row_stride * height, y_data_length);
@@ -952,9 +953,16 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 					uint8_t * y_staged = yuv_staging.data();
 					uint8_t * u_staged = y_staged + y_bytes;
 					uint8_t * v_staged = u_staged + u_bytes;
+					// Whole rows, one memcpy each. Copying only the used span of each row
+					// (1280 byte rows hold an 832 pixel picture, so 1.86 MB instead of
+					// 2.29 MB) measured the same 19-20 ms: these reads run at about
+					// 100 MB/s whatever their volume, which is a per-access floor on CPU
+					// reads of the codec's buffer, not a bandwidth limit. The wide copy is
+					// the simpler one, so it stays.
 					memcpy(y_staged, y_data, y_bytes);
 					memcpy(u_staged, u_data, u_bytes);
 					memcpy(v_staged, v_data, v_bytes);
+					staged_bytes = y_bytes + u_bytes + v_bytes;
 					y_data = y_staged;
 					u_data = u_staged;
 					v_data = v_staged;
@@ -962,18 +970,23 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				profile_stage_end = std::chrono::steady_clock::now();
 
 				// Once per decoder thread: which plane layout this codec actually hands
-				// over, because that is what decides whether the vector path can run.
+				// over, because that is what decides whether the vector path can run, and
+				// how much the staging copy moves, so its bandwidth comes out of the
+				// timings without another build.
 				thread_local bool layout_logged = false;
 				if (!layout_logged)
 				{
 					layout_logged = true;
-					spdlog::info("Decoded YUV planes: row strides y {} u {} v {}, pixel strides u {} v {}, v {} bytes after u",
+					spdlog::info("Decoded YUV planes: {}x{}, row strides y {} u {} v {}, pixel strides u {} v {}, v {} bytes after u, {} bytes staged",
+					        width,
+					        height,
 					        y_row_stride,
 					        u_row_stride,
 					        v_row_stride,
 					        u_pixel_stride,
 					        v_pixel_stride,
-					        v_data - u_data);
+					        v_data - u_data,
+					        staged_bytes);
 				}
 
 				// BT.601 conversion in fixed point (coefficients scaled by 1024), factored
