@@ -343,8 +343,21 @@ void stream_defoveator::defoveate(vk::raii::CommandBuffer & command_buffer,
 
 		glm::uvec2 in(0);
 		glm::vec2 out(-0.5 * out_size.width, -0.5 * out_size.height); // pixel coordinates
+#if WIVRN_WAVE_RUNTIME
+		// Wave displays the last row of a submitted texture at the top, so
+		// scene::projection_matrix renders the GUI and the world bottom-up to
+		// match. The defoveator writes the streamed image itself, and its
+		// top-down row order then reaches Wave inverted: the game arrived upside
+		// down on the Focus Plus while the menus stayed upright. Mirroring the
+		// output positions (not the source texcoords) puts the video in the same
+		// bottom-up convention; the foveation grid is symmetric in y, so each
+		// band keeps its own resolution ratio, and the pipeline never culls.
+		glm::vec2 out_pixel_size(2. / out_size.width,
+		                         -2. / out_size.height);
+#else
 		glm::vec2 out_pixel_size(2. / out_size.width,
 		                         2. / out_size.height);
+#endif
 		for (auto [iy, n_out_y]: utils::enumerate_range(py))
 		{
 			// number of output pixels per source pixels
