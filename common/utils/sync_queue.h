@@ -20,6 +20,7 @@
 #pragma once
 
 #include <cassert>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -108,6 +109,28 @@ public:
 
 		while (!queue.empty() && !pred(queue.front()))
 			queue.pop_front();
+	}
+
+	// Like pop, but gives up once the timeout expires instead of waiting for an
+	// item. Callers that must not stall - a thread draining a socket, say - need
+	// this: an unbounded wait here backs the producer up until it starts
+	// discarding data.
+	template <typename Rep, typename Period>
+	std::optional<T> pop_for(std::chrono::duration<Rep, Period> timeout)
+	{
+		std::unique_lock lock(mutex);
+
+		if (not cv.wait_for(lock, timeout, [&]() { return !queue.empty() || closed; }))
+			return {};
+
+		if (closed)
+			throw sync_queue_closed{};
+
+		assert(!queue.empty());
+		T item = std::move(queue.front());
+		queue.pop_front();
+
+		return item;
 	}
 
 	T & peek()
