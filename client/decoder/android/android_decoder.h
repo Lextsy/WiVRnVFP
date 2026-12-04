@@ -160,6 +160,12 @@ private:
 	// Surface-less decode: convert one codec output buffer and hand it to the scene.
 	void deliver_output_buffer(int32_t index, const AMediaCodecBufferInfo & info);
 
+	// Hand one dequeued output buffer to the decoder thread, which reads the frame and
+	// only then returns the buffer. Both the API 28+ async callback and the older
+	// synchronous pump go through here, so a buffer is never released before its bytes
+	// have been consumed.
+	void queue_output_buffer(AMediaCodec * codec, int32_t index, const AMediaCodecBufferInfo & info);
+
 public:
 	decoder(vk::raii::Device & device,
 	        vk::raii::PhysicalDevice & physical_device,

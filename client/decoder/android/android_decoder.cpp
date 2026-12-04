@@ -254,14 +254,28 @@ decoder::decoder(
 					ssize_t out = AMediaCodec_dequeueOutputBuffer(mc, &info, 10000);
 					if (out >= 0)
 					{
-						if (AMediaCodec_releaseOutputBuffer(mc, out, info.size != 0) != AMEDIA_OK)
+						if (surfaceless_decode)
+						{
+							// No surface consumes these buffers: the bytes are the frame,
+							// so the decoder thread has to read them before the buffer
+							// goes back.
+							queue_output_buffer(mc, int32_t(out), info);
+						}
+						else if (AMediaCodec_releaseOutputBuffer(mc, out, info.size != 0) != AMEDIA_OK)
 							spdlog::error("AMediaCodec_releaseOutputBuffer: MediaCodec error");
 						if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
 							break;
 					}
 					else if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
 					{
-						spdlog::info("Mediacodec format changed");
+						// Without the async callback this is the only place the output
+						// geometry exists: the conversion needs the stride, slice height,
+						// crop and colour format the codec settled on.
+						AMediaFormat_ptr output_format(AMediaCodec_getOutputFormat(mc));
+						if (output_format)
+							on_media_format_changed(mc, this, output_format.get());
+						else
+							spdlog::info("Mediacodec format changed");
 					}
 				}
 				catch (const utils::sync_queue_closed &)
@@ -1413,15 +1427,20 @@ void decoder::on_media_output_available(AMediaCodec * media_codec, void * userda
 {
 	auto self = (decoder *)userdata;
 	const AMediaCodecBufferInfo info = bufferInfo != nullptr ? *bufferInfo : AMediaCodecBufferInfo{};
-	self->jobs.push([=]() {
+	self->queue_output_buffer(media_codec, index, info);
+}
+
+void decoder::queue_output_buffer(AMediaCodec * codec, int32_t index, const AMediaCodecBufferInfo & info)
+{
+	jobs.push([this, codec, index, info]() {
 		// Surface-less: these bytes are the frame, so they are read here and the buffer
 		// goes back unrendered - there is no surface to render to. With a surface the
 		// release itself is what pushes the frame into the ImageReader.
-		if (self->surfaceless_decode and info.size != 0)
+		if (surfaceless_decode and info.size != 0)
 		{
 			try
 			{
-				self->deliver_output_buffer(index, info);
+				deliver_output_buffer(index, info);
 			}
 			catch (const std::exception & e)
 			{
@@ -1431,7 +1450,7 @@ void decoder::on_media_output_available(AMediaCodec * media_codec, void * userda
 					spdlog::warn("Dropped surface-less frame ({} so far): {}", count, e.what());
 			}
 		}
-		auto status = AMediaCodec_releaseOutputBuffer(media_codec, index, not self->surfaceless_decode and info.size != 0);
+		auto status = AMediaCodec_releaseOutputBuffer(codec, index, not surfaceless_decode and info.size != 0);
 		if (status != AMEDIA_OK)
 			spdlog::error("AMediaCodec_releaseOutputBuffer: MediaCodec error {}({})",
 			              int(status),
