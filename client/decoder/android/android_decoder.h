@@ -112,6 +112,12 @@ private:
 
 	utils::sync_queue<input_buffer> input_buffers;
 	input_buffer current_input_buffer; // Only accessed in network thread
+	// A frame whose first shard found no codec input buffer free. Its remaining
+	// shards are dropped and its feedback reports it as never sent to the decoder,
+	// so the encoder re-keys instead of this thread waiting for the decoder to
+	// catch up. Only accessed in the network thread.
+	std::optional<uint64_t> starved_frame;
+	uint64_t starved_frames = 0;
 	utils::sync_queue<std::function<bool(void)>> jobs;
 
 	struct frame_info

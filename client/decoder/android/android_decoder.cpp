@@ -351,8 +351,36 @@ decoder::~decoder()
 
 void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame_index, bool partial)
 {
+	if (starved_frame)
+	{
+		if (*starved_frame == frame_index)
+			return;
+		if (frame_index > *starved_frame)
+			// Its last shard never arrived, so it is already lost; do not let it
+			// suppress every frame after it.
+			starved_frame.reset();
+	}
+
 	if (current_input_buffer.data == nullptr)
-		current_input_buffer = input_buffers.pop();
+	{
+		auto buffer = input_buffers.pop_for(std::chrono::milliseconds(20));
+		if (!buffer)
+		{
+			// Codec input buffers come back only once the decoder has consumed
+			// what was queued in them, so whenever decoding is slower than the
+			// encoder is offering frames they are all in flight. Waiting for one
+			// here blocks the thread that drains the network socket: the receive
+			// buffer fills, later shards are dropped by the kernel for good, and
+			// the session never recovers. Dropping the frame keeps the socket
+			// draining, and frame_completed reports the loss so the encoder can
+			// re-key.
+			starved_frame = frame_index;
+			if (starved_frames++ % 30 == 0)
+				spdlog::warn("no decoder input buffer for frame {}, dropping it ({} dropped)", frame_index, starved_frames);
+			return;
+		}
+		current_input_buffer = *buffer;
+	}
 	else if (current_input_buffer.frame_index != frame_index)
 	{
 		// Reuse the input buffer, discard existing data
@@ -389,6 +417,21 @@ void decoder::push_data(std::span<std::span<const uint8_t>> data, uint64_t frame
 
 void decoder::frame_completed(const wivrn::from_headset::feedback & feedback, const wivrn::to_headset::video_stream_data_shard::view_info_t & view_info)
 {
+	if (starved_frame and *starved_frame == feedback.frame_index)
+	{
+		// push_data could not hand this frame to the decoder. Report it with the
+		// timestamps the accumulator gathered and sent_to_decoder left at 0: that
+		// is what tells the encoder this frame never reached the decoder, so it
+		// re-keys instead of continuing to predict from a frame that does not exist.
+		starved_frame.reset();
+		auto lost = feedback;
+		lost.sent_to_decoder = 0;
+		lost.received_from_decoder = 0;
+		if (auto scene = weak_scene.lock())
+			scene->send_feedback(lost);
+		return;
+	}
+
 	if (not media_codec)
 	{
 		// If media_codec is not initialized, frame processing ends here
