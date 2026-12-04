@@ -24,3 +24,16 @@ local.properties
 compile_commands.json
 openssl-prebuilt/
 !libopenxr_loader.so
+
+# Signing keys and local credentials: never commit.
+*.jks
+*.pk8
+*.p12
+.env
+.netrc
+*.pem
+
+# The WaveVR SDK is proprietary and is supplied through gradle's wave_sdk_dir.
+# Ignored so that unzipping it next to the sources cannot leak it via git add.
+wave-sdk/
+wvr_client.aar
