@@ -49,6 +49,8 @@ void default_idr_handler::on_feedback(const from_headset::feedback & f)
 	                   [this, &f](running r) {
 		                   if (not f.sent_to_decoder and f.frame_index >= r.first_p and not is_non_ref_frame(f.frame_index))
 		                   {
+			                   if (last_idr_frame != uint64_t(-1) and f.frame_index - last_idr_frame < min_frames_between_idr)
+				                   return;
 			                   U_LOG_I("IDR frame needed on stream %d", f.stream_index);
 			                   state = need_idr{};
 		                   }
@@ -63,6 +65,7 @@ void default_idr_handler::reset()
 	U_LOG_D("IDR handler reset");
 	state = need_idr{};
 	non_ref_frames.assign(512, uint64_t(-1));
+	last_idr_frame = uint64_t(-1);
 }
 
 bool default_idr_handler::should_skip(uint64_t frame_id)
@@ -102,6 +105,7 @@ default_idr_handler::frame_type default_idr_handler::get_type(uint64_t frame_ind
 	return std::visit(utils::overloaded{
 	                          [this, frame_index](need_idr) {
 		                          U_LOG_D("IDR frame needed");
+		                          last_idr_frame = frame_index;
 		                          state = wait_idr_feedback{frame_index};
 		                          return frame_type::i;
 	                          },

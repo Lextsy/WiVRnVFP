@@ -56,6 +56,13 @@ class default_idr_handler : public idr_handler
 	};
 	std::variant<need_idr, wait_idr_feedback, idr_received, running> state;
 	std::vector<uint64_t> non_ref_frames{512, uint64_t(-1)};
+	uint64_t last_idr_frame = uint64_t(-1);
+	// A keyframe is several times the size of a P-frame, and requests for one are
+	// driven by frames the client could not decode - the very condition that makes
+	// the link worse. Answering every request turned a bad stretch into a storm of
+	// six keyframes per second that kept the stream from ever recovering. One
+	// recovery per this many frames is plenty to resync.
+	static constexpr uint64_t min_frames_between_idr = 15;
 
 public:
 	enum class frame_type
