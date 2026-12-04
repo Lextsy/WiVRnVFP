@@ -30,7 +30,6 @@
 #include <cassert>
 #include <chrono>
 #include <format>
-#include <fstream>
 #include <magic_enum.hpp>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
@@ -184,7 +183,7 @@ decoder::decoder(
 			// Ask for linear NV12 instead of letting the codec choose: in buffer mode
 			// Qualcomm decoders reach for a tiled surface format, and the conversion
 			// reads rows at a constant stride. The format that actually comes back is
-			// reported by on_media_format_changed, which records the real geometry.
+			// reported by schedule_media_format_changed, which records the real geometry.
 			// 0x15 is COLOR_FormatYUV420SemiPlanar from the Java format constants; the
 			// NDK headers never name it.
 			AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, 0x15);
@@ -227,7 +226,7 @@ decoder::decoder(
 		AMediaCodecOnAsyncNotifyCallback callback{
 		        .onAsyncInputAvailable = decoder::on_media_input_available,
 		        .onAsyncOutputAvailable = decoder::on_media_output_available,
-		        .onAsyncFormatChanged = decoder::on_media_format_changed,
+		        .onAsyncFormatChanged = decoder::schedule_media_format_changed,
 		        .onAsyncError = decoder::on_media_error,
 		};
 #pragma clang diagnostic push
@@ -293,10 +292,7 @@ decoder::decoder(
 						// geometry exists: the conversion needs the stride, slice height,
 						// crop and colour format the codec settled on.
 						AMediaFormat_ptr output_format(AMediaCodec_getOutputFormat(mc));
-						if (output_format)
-							on_media_format_changed(mc, this, output_format.get());
-						else
-							spdlog::info("Mediacodec format changed");
+						schedule_media_format_changed(mc, this, output_format.get());
 					}
 				}
 				catch (const utils::sync_queue_closed &)
@@ -1013,8 +1009,6 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(co
 				// following that pointer reads whatever follows the UV plane and the
 				// conversion turns the picture green. Derive V from U whenever both chroma
 				// planes are strided by two.
-				const uint8_t * reported_v_data = v_data;
-				const int reported_v_data_length = v_data_length;
 				const bool interleaved_uv = u_pixel_stride == 2 && v_pixel_stride == 2;
 				if (interleaved_uv)
 				{
@@ -1065,40 +1059,6 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(co
 					if (v_bytes != 0)
 						memcpy(v_staged, v_data, v_bytes);
 					staged_bytes = y_bytes + u_bytes + v_bytes;
-
-					// Temporary diagnostics: hand the codec's own planes out over adb, raw
-					// and unparsed, plus what the plane API claims about them, so the real
-					// layout can be settled from the bytes rather than from the reported
-					// strides (which disagree with the plane offsets on this codec). Two
-					// frames per stream, then never again.
-					static std::atomic<unsigned> dump_count{0};
-					if (unsigned n = dump_count++; n == 2 || n == 200)
-					{
-						const std::string base = "/storage/emulated/0/Android/data/org.meumeu.wivrn.local/files/dbg-" + std::to_string(stream_index) + '-' + std::to_string(n);
-						const std::array<const uint8_t *, 3> plane_src{y_data, u_data, reported_v_data};
-						const std::array<size_t, 3> plane_len{std::min<size_t>(y_data_length, 896 * 896),
-						                                      std::min<size_t>(u_data_length, 896 * 448),
-						                                      std::min<size_t>(reported_v_data_length, 896 * 448)};
-						for (unsigned p = 0; p < 3; ++p)
-						{
-							std::ofstream plane_file(base + "-p" + std::to_string(p), std::ios::binary);
-							plane_file.write(reinterpret_cast<const char *>(plane_src[p]), plane_len[p]);
-						}
-						auto head = [](const uint8_t * p) {
-							std::string s;
-							for (int i = 0; i < 16; ++i)
-								s += std::format("{:02x} ", p[i]);
-							return s;
-						};
-						spdlog::info("plane dump {}: lengths {} {} {}, heads [{}] [{}] [{}]",
-						             base,
-						             plane_len[0],
-						             plane_len[1],
-						             plane_len[2],
-						             head(y_data),
-						             head(u_data),
-						             head(reported_v_data));
-					}
 
 					y_data = y_staged;
 					u_data = u_staged;
@@ -1295,7 +1255,7 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(co
 // Surface-less decode (API 25): turn one MediaCodec output buffer into a frame. The
 // codec's own buffers are the only frames whose bytes this device's CPU is guaranteed
 // to observe, and with no AImage to ask there is nothing to query about the layout, so
-// everything here comes from the output format recorded by on_media_format_changed.
+// everything here comes from the output geometry published by apply_output_geometry.
 void decoder::deliver_output_buffer(int32_t index, const AMediaCodecBufferInfo & info)
 {
 	// push_data queues presentationTimeUs = frame_index * 10'000 and frame_infos
@@ -1343,13 +1303,18 @@ void decoder::deliver_output_buffer(int32_t index, const AMediaCodecBufferInfo &
 	if (chroma_offset + chroma_bytes > buffer_size)
 		throw std::runtime_error("chroma lies outside the output buffer");
 	src.plane[1] = base + chroma_offset;
-	src.row_stride[1] = int(stride);
+	// A planar chroma plane holds width/2 samples per row, so its row stride is half
+	// the luma stride. Borrowing the luma stride here read U with double spacing and
+	// staged 147456 bytes for a 73728-byte plane, which swallowed the whole V plane
+	// into the U copy: the log showed 294912 + 147456 + 73728 bytes staged for a
+	// 442368-byte frame.
+	src.row_stride[1] = int(planar ? stride / 2 : stride);
 	src.pixel_stride[1] = planar ? 1 : 2;
 	src.plane_length[1] = int(buffer_size - chroma_offset);
 	// Semi-planar is one interleaved UV plane: plane 2 is its second byte, which the
 	// conversion derives from plane 1 anyway.
 	src.plane[2] = planar ? src.plane[1] + chroma_size : src.plane[1] + 1;
-	src.row_stride[2] = int(stride);
+	src.row_stride[2] = src.row_stride[1];
 	src.pixel_stride[2] = src.pixel_stride[1];
 	src.plane_length[2] = int(buffer_size - size_t(src.plane[2] - base));
 
@@ -1409,56 +1374,78 @@ void decoder::on_media_error(AMediaCodec *, void * userdata, media_status_t erro
 			                .stream_index = self->stream_index});
 	}
 }
-void decoder::on_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat * format)
+// The geometry is read by deliver_output_buffer on the job thread, so it has to be
+// published there too. Recording it wherever the codec signals it (the async callback
+// thread, or the pump loop on API < 28) lets a frame allocated with one stride be
+// converted with the next one's, and the copy then runs off the end of the output
+// mapping: that is the SIGSEGV in memcpy on thread "decoder-0" that appeared the moment
+// the job thread stopped being preempted into lockstep with the pump. The
+// AMediaFormat itself is only valid during the callback, so its values are read here and
+// carried to the job as plain data.
+void decoder::schedule_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat * format)
 {
 	auto self = (decoder *)userdata;
-	if (not self->surfaceless_decode)
+	if (format == nullptr)
 	{
 		spdlog::info("Mediacodec format changed");
 		return;
 	}
-	if (format == nullptr)
-		return;
 
+	output_geometry g;
+	g.coded_width = self->stream_width;
+	g.coded_height = self->stream_height;
 	int32_t value = 0;
-	int32_t crop_right = 0;
-	int32_t crop_bottom = 0;
-	self->out_stride = 0;
-	self->out_slice_height = 0;
-	self->out_color_format = 0;
-	self->out_crop_left = 0;
-	self->out_crop_top = 0;
 	if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_STRIDE, &value))
-		self->out_stride = uint32_t(value);
+		g.stride = uint32_t(value);
 	// The NDK either marks these keys API 28 (slice-height) or never names them at all
 	// (the crop), yet a MediaFormat key is only a string and these are the names
 	// MediaFormat itself uses, so ask for them directly.
 	if (AMediaFormat_getInt32(format, "slice-height", &value))
-		self->out_slice_height = uint32_t(value);
+		g.slice_height = uint32_t(value);
 	if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, &value))
-		self->out_color_format = value;
+		g.color_format = value;
 	if (AMediaFormat_getInt32(format, "crop-left", &value))
-		self->out_crop_left = value;
+		g.crop_left = value;
 	if (AMediaFormat_getInt32(format, "crop-top", &value))
-		self->out_crop_top = value;
-	if (AMediaFormat_getInt32(format, "crop-right", &crop_right))
-		crop_right += 1;
-	if (AMediaFormat_getInt32(format, "crop-bottom", &crop_bottom))
-		crop_bottom += 1;
+		g.crop_top = value;
+	if (AMediaFormat_getInt32(format, "crop-right", &value))
+		g.crop_right = value + 1;
+	if (AMediaFormat_getInt32(format, "crop-bottom", &value))
+		g.crop_bottom = value + 1;
+
+	self->jobs.push([self, g]() {
+		self->apply_output_geometry(g);
+		return false;
+	});
+}
+
+void decoder::apply_output_geometry(output_geometry g)
+{
+	if (not surfaceless_decode)
+	{
+		spdlog::info("Mediacodec format changed");
+		return;
+	}
+
+	out_stride = g.stride;
+	out_slice_height = g.slice_height;
+	out_color_format = g.color_format;
+	out_crop_left = g.crop_left;
+	out_crop_top = g.crop_top;
 	// The stride and colour format are the two numbers the conversion cannot survive
 	// without, and on a tiled answer no amount of pointer arithmetic fixes the
 	// picture, so they belong in the log rather than in a hexdump afterwards.
 	spdlog::info(
 	        "surface-less output format: coded {}x{} stride {} slice {} crop [{},{},{},{}] color {:#x}",
-	        self->stream_width,
-	        self->stream_height,
-	        self->out_stride,
-	        self->out_slice_height,
-	        self->out_crop_left,
-	        self->out_crop_top,
-	        crop_right,
-	        crop_bottom,
-	        uint32_t(self->out_color_format));
+	        g.coded_width,
+	        g.coded_height,
+	        g.stride,
+	        g.slice_height,
+	        g.crop_left,
+	        g.crop_top,
+	        g.crop_right,
+	        g.crop_bottom,
+	        uint32_t(g.color_format));
 }
 void decoder::on_media_input_available(AMediaCodec * media_codec, void * userdata, int32_t index)
 {

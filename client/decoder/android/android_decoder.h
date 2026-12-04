@@ -123,7 +123,23 @@ private:
 
 	std::thread worker;
 	static void on_media_error(AMediaCodec *, void * userdata, media_status_t error, int32_t actionCode, const char * detail);
-	static void on_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat *);
+	// Output geometry exactly as the codec reports it: read on whichever thread the
+	// codec signals on, published on the job thread that converts with it.
+	struct output_geometry
+	{
+		uint32_t coded_width = 0;
+		uint32_t coded_height = 0;
+		uint32_t stride = 0;
+		uint32_t slice_height = 0;
+		int32_t color_format = 0;
+		int32_t crop_left = 0;
+		int32_t crop_top = 0;
+		int32_t crop_right = 0;
+		int32_t crop_bottom = 0;
+	};
+
+	void apply_output_geometry(output_geometry);
+	static void schedule_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat *);
 	static void on_media_input_available(AMediaCodec *, void * userdata, int32_t index);
 	static void on_media_output_available(AMediaCodec *, void * userdata, int32_t index, AMediaCodecBufferInfo * bufferInfo);
 
