@@ -868,10 +868,15 @@ void scenes::stream::render(const XrFrameState & frame_state)
 
 	if (state_ == state::stalled)
 	{
-		// An idle headset has no frames to show; this is where the application
-		// launcher belongs. Popping the scene here closed the session, which
-		// dropped the server's stream socket ("Connection refused") and killed the
-		// application session, so no application could ever be started from here.
+		// Popping the scene here closed the session, which dropped the server's
+		// stream socket ("Connection refused") and killed the application session,
+		// so no application could ever be started from here. Stay and keep the
+		// connection alive instead; the launcher is the user's to open.
+		//
+		// Opening that launcher from here is what froze the session: an
+		// interactable tab makes is_gui_interactable() true, the client then
+		// reports VISIBLE instead of FOCUSED, and the application is paused -
+		// precisely the frames the stall guard is waiting for.
 		XrTime now = instance.now();
 		if (now - last_app_list_request > 1'000'000'000)
 		{
@@ -882,8 +887,6 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			        .variant = application::get_messages_info().variant,
 			});
 		}
-
-		next_gui_status = stream_tab::applications;
 	}
 
 	if (device.waitForFences(*fence, VK_TRUE, UINT64_MAX) == vk::Result::eTimeout)
