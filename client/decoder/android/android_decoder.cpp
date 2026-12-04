@@ -26,15 +26,18 @@
 #ifdef __ARM_NEON
 #include <arm_neon.h>
 #endif
+#include <array>
 #include <cassert>
 #include <chrono>
-#include <optional>
+#include <format>
+#include <fstream>
 #include <magic_enum.hpp>
 #include <media/NdkImage.h>
 #include <media/NdkImageReader.h>
 #include <media/NdkMediaCodec.h>
 #include <media/NdkMediaFormat.h>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <spdlog/spdlog.h>
 #include <thread>
@@ -130,26 +133,42 @@ decoder::decoder(
 
 	auto width = description.width;
 	auto height = description.height / (stream_index == 2 ? 2 : 1);
+	stream_width = width;
+	stream_height = height;
 	int api_level = android_api_level();
 
-	AImageReader * ir;
-	// PRIVATE format gives GPU buffers that Vulkan can import directly (API 26+).
-	// Older APIs only expose CPU-accessible planes, so ask for YUV_420_888 and upload
-	// decoded frames manually.
-	// The CPU path copies each frame into a Vulkan linear image and the render thread
-	// holds the AImage (in the blit handle) until the frame's fence signals, so a
-	// 2-image budget saturates the reader: AImageReader_acquireLatestImage then fails
-	// with MediaCodec error -30002 and delivery stalls for ~1s, tripping the stall
-	// guard. 4 images matches the MediaCodec surface depth and decouples decode from
-	// the render thread's fence-hold.
-	cpu_decode_path = api_level < 26;
-	const int image_reader_max_images = api_level >= 26 ? 2 : 4;
-	media_status_t ir_status = AImageReader_new(width, height, api_level >= 26 ? AIMAGE_FORMAT_PRIVATE : AIMAGE_FORMAT_YUV_420_888, image_reader_max_images, &ir);
-	check(ir_status, "AImageReader_new");
-	image_reader.reset(ir, AImageReader_deleter{});
+	// API 26+ hands the decoder's output to an AImageReader in the PRIVATE format:
+	// the buffer it allocates can be imported into Vulkan directly and nothing has to
+	// touch the pixels.
+	//
+	// Older APIs have no such import, so the frame has to reach the CPU - but a reader
+	// does not deliver readable pixels on the Vive Focus Plus. Whatever format is
+	// requested, its buffers are memory the codec writes on the GPU: the plane pointers
+	// handed to the CPU address a buffer of zeros (dumped planes measure luma 100% zero
+	// across all 802752 bytes), so the composited picture is green noise. And neither
+	// way of influencing that allocation exists on API 25: AImageReader_new refuses
+	// RGBA_8888 (-10004), and AImageReader_newWithUsage, which would ask gralloc for
+	// CPU-readable storage, is API 26.
+	//
+	// So API 25 decodes surface-less: MediaCodec keeps its output in its own buffers
+	// and AMediaCodec_getOutputBuffer (API 21) hands the CPU bytes it necessarily
+	// observes. Everything downstream is unchanged - the upload path just gets its
+	// planes from an output buffer instead of an AImage.
+	surfaceless_decode = api_level < 26;
+	if (not surfaceless_decode)
+	{
+		AImageReader * ir;
+		// Two images is enough here because nothing copies: the render thread imports
+		// the hardware buffer and releases the AImage when the frame's fence signals.
+		// (The reader-based CPU path this replaces needed four - holding an AImage
+		// across a copy saturated a 2-image budget, and AImageReader_acquireLatestImage
+		// then failed with MediaCodec error -30002 while delivery stalled for ~1s.)
+		check(AImageReader_new(width, height, AIMAGE_FORMAT_PRIVATE, 2, &ir), "AImageReader_new");
+		image_reader.reset(ir, AImageReader_deleter{});
 
-	AImageReader_ImageListener listener{this, on_image_available};
-	check(AImageReader_setImageListener(ir, &listener), "AImageReader_setImageListener");
+		AImageReader_ImageListener listener{this, on_image_available};
+		check(AImageReader_setImageListener(ir, &listener), "AImageReader_setImageListener");
+	}
 
 	{
 		AMediaFormat_ptr format(AMediaFormat_new());
@@ -160,6 +179,16 @@ decoder::decoder(
 		AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_HEIGHT, height);
 		AMediaFormat_setString(format.get(), "operating-rate", std::to_string(std::ceil(description.frame_rate)).c_str());
 		AMediaFormat_setString(format.get(), "priority", "0");
+		if (surfaceless_decode)
+		{
+			// Ask for linear NV12 instead of letting the codec choose: in buffer mode
+			// Qualcomm decoders reach for a tiled surface format, and the conversion
+			// reads rows at a constant stride. The format that actually comes back is
+			// reported by on_media_format_changed, which records the real geometry.
+			// 0x15 is COLOR_FormatYUV420SemiPlanar from the Java format constants; the
+			// NDK headers never name it.
+			AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, 0x15);
+		}
 
 		media_codec.reset(AMediaCodec_createDecoderByType(mime(description.codec[stream_index])));
 
@@ -168,9 +197,11 @@ decoder::decoder(
 
 		spdlog::info("Created MediaCodec decoder for {}", mime(description.codec[stream_index]));
 
-		ANativeWindow * window;
+		// No window surface-less: the codec produces buffers, not frames.
+		ANativeWindow * window = nullptr;
 
-		check(AImageReader_getWindow(image_reader.get(), &window), "AImageReader_getWindow");
+		if (image_reader)
+			check(AImageReader_getWindow(image_reader.get(), &window), "AImageReader_getWindow");
 
 		AMediaCodecOnAsyncNotifyCallback callback{
 		        .onAsyncInputAvailable = decoder::on_media_input_available,
@@ -196,50 +227,50 @@ decoder::decoder(
 	}
 
 #if __ANDROID_API__ < 28
-		if (api_level < 28)
-		{
-			// AMediaCodec_setAsyncNotifyCallback is API 28+. Older releases get their
-			// input buffers dequeued here (push_data fills them) and their output
-			// buffers released here, which is what feeds the ImageReader surface.
-			pump_thread = std::thread([this, mc = media_codec.get()]() {
-				while (not pump_stop)
+	if (api_level < 28)
+	{
+		// AMediaCodec_setAsyncNotifyCallback is API 28+. Older releases get their
+		// input buffers dequeued here (push_data fills them) and their output
+		// buffers released here, which is what feeds the ImageReader surface.
+		pump_thread = std::thread([this, mc = media_codec.get()]() {
+			while (not pump_stop)
+			{
+				try
 				{
-					try
+					ssize_t idx = AMediaCodec_dequeueInputBuffer(mc, 10000);
+					if (idx >= 0)
 					{
-						ssize_t idx = AMediaCodec_dequeueInputBuffer(mc, 10000);
-						if (idx >= 0)
-						{
-							size_t size = 0;
-							uint8_t * data = AMediaCodec_getInputBuffer(mc, idx, &size);
-							if (data)
-								input_buffers.push(input_buffer{
-								        .idx = int32_t(idx),
-								        .capacity = size,
-								        .data = data,
-								});
-						}
-
-						AMediaCodecBufferInfo info{};
-						ssize_t out = AMediaCodec_dequeueOutputBuffer(mc, &info, 10000);
-						if (out >= 0)
-						{
-							if (AMediaCodec_releaseOutputBuffer(mc, out, info.size != 0) != AMEDIA_OK)
-								spdlog::error("AMediaCodec_releaseOutputBuffer: MediaCodec error");
-							if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
-								break;
-						}
-						else if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
-						{
-							spdlog::info("Mediacodec format changed");
-						}
+						size_t size = 0;
+						uint8_t * data = AMediaCodec_getInputBuffer(mc, idx, &size);
+						if (data)
+							input_buffers.push(input_buffer{
+							        .idx = int32_t(idx),
+							        .capacity = size,
+							        .data = data,
+							});
 					}
-					catch (const utils::sync_queue_closed &)
+
+					AMediaCodecBufferInfo info{};
+					ssize_t out = AMediaCodec_dequeueOutputBuffer(mc, &info, 10000);
+					if (out >= 0)
 					{
-						return;
+						if (AMediaCodec_releaseOutputBuffer(mc, out, info.size != 0) != AMEDIA_OK)
+							spdlog::error("AMediaCodec_releaseOutputBuffer: MediaCodec error");
+						if (info.flags & AMEDIACODEC_BUFFER_FLAG_END_OF_STREAM)
+							break;
+					}
+					else if (out == AMEDIACODEC_INFO_OUTPUT_FORMAT_CHANGED)
+					{
+						spdlog::info("Mediacodec format changed");
 					}
 				}
-			});
-		}
+				catch (const utils::sync_queue_closed &)
+				{
+					return;
+				}
+			}
+		});
+	}
 #endif
 	worker = utils::named_thread(
 	        "decoder-" + std::to_string(stream_index),
@@ -380,8 +411,8 @@ void decoder::on_image_available(AImageReader * reader)
 		thread_local uint64_t profile_count = 0;
 		const auto entered = std::chrono::steady_clock::now();
 		const long gap_us = previous.time_since_epoch().count() == 0
-		                  ? 0
-		                  : std::chrono::duration_cast<std::chrono::microseconds>(entered - previous).count();
+		                            ? 0
+		                            : std::chrono::duration_cast<std::chrono::microseconds>(entered - previous).count();
 		previous = entered;
 
 		int64_t fake_timestamp_ns;
@@ -400,25 +431,20 @@ void decoder::on_image_available(AImageReader * reader)
 
 		assert(info->feedback.frame_index == frame_index);
 
-		auto vk_data = map_hardware_buffer(image.get());
+		auto vk_data = map_hardware_buffer(source_from_aimage(image.get()));
 
 		const long work_us = std::chrono::duration_cast<std::chrono::microseconds>(
 		                             std::chrono::steady_clock::now() - entered)
 		                             .count();
 		if ((profile_count++ % 60) == 0)
 			spdlog::info("Decoded frame profile #{}: {} ms since the previous frame arrived, {} ms to map and convert",
-			        profile_count,
-			        gap_us / 1000,
-			        work_us / 1000);
+			             profile_count,
+			             gap_us / 1000,
+			             work_us / 1000);
 
-		// The CPU path copied the planes into a private Vulkan image; the reader
-		// buffer is free to recycle now. Holding the AImage in the blit handle
-		// (until the frame's fence signals) saturates the ImageReader budget:
-		// AImageReader_acquireLatestImage then fails with MediaCodec error -30002
-		// and delivery stalls for ~1s, tripping the stall guard. The PRIVATE path
-		// imports the hardware buffer, so its AImage must stay alive.
-		if (cpu_decode_path)
-			image.reset();
+		// The PRIVATE buffer Vulkan imported lives in this AImage, so it stays pinned
+		// in the blit handle until the frame's fence signals - releasing it earlier
+		// would hand the reader back a buffer the GPU is still sampling.
 
 		auto handle = std::make_shared<android_blit_handle>(
 		        info->feedback,
@@ -533,106 +559,132 @@ void decoder::create_sampler(const AHardwareBuffer_Desc & buffer_desc, vk::Andro
 }
 
 #ifdef __ARM_NEON
-	// Eight luma pixels per iteration of the API-25 colour conversion: the scalar loop
-	// needs about 30 cycles a pixel here, which is what caps an 832x896 eye near
-	// 25 frames/s. Same coefficients, same arithmetic shift and same clamp as the scalar
-	// path - the caller checks the two agree on the first frame and stays scalar if they
-	// ever differ. Returns how many leading pixels it wrote, always a multiple of eight,
-	// so whatever the width leaves over is left to the scalar loop.
-	static uint32_t convert_yuv420_neon_row(const uint8_t * src_y, const uint8_t * src_u, const uint8_t * src_v, uint8_t * out, uint32_t pixels, int chroma_pixel_stride, bool shared_chroma)
+// Eight luma pixels per iteration of the API-25 colour conversion: the scalar loop
+// needs about 30 cycles a pixel here, which is what caps an 832x896 eye near
+// 25 frames/s. Same coefficients, same arithmetic shift and same clamp as the scalar
+// path - the caller checks the two agree on the first frame and stays scalar if they
+// ever differ. Returns how many leading pixels it wrote, always a multiple of eight,
+// so whatever the width leaves over is left to the scalar loop.
+static uint32_t convert_yuv420_neon_row(const uint8_t * src_y, const uint8_t * src_u, const uint8_t * src_v, uint8_t * out, uint32_t pixels, int chroma_pixel_stride, bool shared_chroma)
+{
+	const int16x8_t bias = vdupq_n_s16(128);
+	const uint8x8_t opaque = vdup_n_u8(255);
+
+	// Clamp to a byte. The products need 32-bit lanes (1436 * 127 overflows int16),
+	// so narrow 32 -> 16 -> 8 once the value is already in range.
+	const auto narrow8 = [](int32x4_t lo, int32x4_t hi) {
+		const uint16x4_t l = vqmovn_s32(vminq_s32(vmaxq_s32(lo, vdupq_n_s32(0)), vdupq_n_s32(255)));
+		const uint16x4_t h = vqmovn_s32(vminq_s32(vmaxq_s32(hi, vdupq_n_s32(0)), vdupq_n_s32(255)));
+		return vmovn_u16(vcombine_u16(l, h));
+	};
+
+	uint32_t x = 0;
+	for (; x + 8 <= pixels; x += 8)
 	{
-		const int16x8_t bias = vdupq_n_s16(128);
-		const uint8x8_t opaque = vdup_n_u8(255);
+		const int16x8_t Y = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src_y + x)));
 
-		// Clamp to a byte. The products need 32-bit lanes (1436 * 127 overflows int16),
-		// so narrow 32 -> 16 -> 8 once the value is already in range.
-		const auto narrow8 = [](int32x4_t lo, int32x4_t hi) {
-			const uint16x4_t l = vqmovn_s32(vminq_s32(vmaxq_s32(lo, vdupq_n_s32(0)), vdupq_n_s32(255)));
-			const uint16x4_t h = vqmovn_s32(vminq_s32(vmaxq_s32(hi, vdupq_n_s32(0)), vdupq_n_s32(255)));
-			return vmovn_u16(vcombine_u16(l, h));
-		};
+		// Eight luma pixels need the four chroma samples for x/2 wherever the codec
+		// put them. This device reports a chroma pixel stride of three, which is
+		// neither planar nor NV12; a table lookup gathers them in one instruction
+		// either way, and the first-frame comparison in the caller is what proves the
+		// gather agrees with the scalar indexing rather than my reading of it.
+		static const uint8x8_t gather_planar = {0, 0, 1, 1, 2, 2, 3, 3};
+		static const uint8x8_t gather_nv12_u = {0, 0, 2, 2, 4, 4, 6, 6};
+		static const uint8x8_t gather_nv12_v = {1, 1, 3, 3, 5, 5, 7, 7};
+		static const uint8x8_t gather_stride3 = {0, 0, 3, 3, 6, 6, 9, 9};
 
-		uint32_t x = 0;
-		for (; x + 8 <= pixels; x += 8)
+		uint8x8_t chroma_u;
+		uint8x8_t chroma_v;
+		if (chroma_pixel_stride == 3)
 		{
-			const int16x8_t Y = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(src_y + x)));
-
-			// Eight luma pixels need the four chroma samples for x/2 wherever the codec
-			// put them. This device reports a chroma pixel stride of three, which is
-			// neither planar nor NV12; a table lookup gathers them in one instruction
-			// either way, and the first-frame comparison in the caller is what proves the
-			// gather agrees with the scalar indexing rather than my reading of it.
-			static const uint8x8_t gather_planar = {0, 0, 1, 1, 2, 2, 3, 3};
-			static const uint8x8_t gather_nv12_u = {0, 0, 2, 2, 4, 4, 6, 6};
-			static const uint8x8_t gather_nv12_v = {1, 1, 3, 3, 5, 5, 7, 7};
-			static const uint8x8_t gather_stride3 = {0, 0, 3, 3, 6, 6, 9, 9};
-
-			uint8x8_t chroma_u;
-			uint8x8_t chroma_v;
-			if (chroma_pixel_stride == 3)
-			{
-				// Samples sit at 0, 3, 6 and 9 of a twelve byte run, so the gather reaches
-				// across two eight byte registers. Sixteen bytes from a 1280 byte row
-				// cannot overrun the staging buffer.
-				const size_t chroma_x = (size_t)(x >> 1) * 3;
-				chroma_u = vtbl2_u8({vld1_u8(src_u + chroma_x), vld1_u8(src_u + chroma_x + 8)}, gather_stride3);
-				chroma_v = vtbl2_u8({vld1_u8(src_v + chroma_x), vld1_u8(src_v + chroma_x + 8)}, gather_stride3);
-			}
-			else if (shared_chroma)
-			{
-				// NV12: the eight bytes at x are exactly the pairs these pixels need.
-				const uint8x8_t pairs = vld1_u8(src_u + x);
-				chroma_u = vtbl1_u8(pairs, gather_nv12_u);
-				chroma_v = vtbl1_u8(pairs, gather_nv12_v);
-			}
-			else
-			{
-				// Planar: four consecutive samples per component, taken as a scalar word so
-				// the last group of a row cannot read past the plane.
-				uint32_t u4;
-				uint32_t v4;
-				memcpy(&u4, src_u + (x >> 1), sizeof(u4));
-				memcpy(&v4, src_v + (x >> 1), sizeof(v4));
-				chroma_u = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(u4)), gather_planar);
-				chroma_v = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(v4)), gather_planar);
-			}
-			const int16x8_t U = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_u)), bias);
-			const int16x8_t V = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_v)), bias);
-
-			const int32x4_t Yl = vmovl_s16(vget_low_s16(Y));
-			const int32x4_t Yh = vmovl_s16(vget_high_s16(Y));
-			const int32x4_t Ul = vmovl_s16(vget_low_s16(U));
-			const int32x4_t Uh = vmovl_s16(vget_high_s16(U));
-			const int32x4_t Vl = vmovl_s16(vget_low_s16(V));
-			const int32x4_t Vh = vmovl_s16(vget_high_s16(V));
-
-			const uint8x8_t R = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Vl, 1436), 10)),
-			        vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Vh, 1436), 10)));
-			const uint8x8_t G = narrow8(vsubq_s32(Yl, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Ul, 352), vmulq_n_s32(Vl, 731)), 10)),
-			        vsubq_s32(Yh, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Uh, 352), vmulq_n_s32(Vh, 731)), 10)));
-			const uint8x8_t B = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Ul, 1815), 10)),
-			        vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Uh, 1815), 10)));
-
-			// vk::Format::eB8G8R8A8Unorm is B, G, R, 255 in memory.
-			const uint8x8x4_t bgra = {B, G, R, opaque};
-			vst4_u8(out + x * 4, bgra);
+			// Samples sit at 0, 3, 6 and 9 of a twelve byte run, so the gather reaches
+			// across two eight byte registers. Sixteen bytes from a 1280 byte row
+			// cannot overrun the staging buffer.
+			const size_t chroma_x = (size_t)(x >> 1) * 3;
+			chroma_u = vtbl2_u8({vld1_u8(src_u + chroma_x), vld1_u8(src_u + chroma_x + 8)}, gather_stride3);
+			chroma_v = vtbl2_u8({vld1_u8(src_v + chroma_x), vld1_u8(src_v + chroma_x + 8)}, gather_stride3);
 		}
-		return x;
+		else if (shared_chroma)
+		{
+			// NV12: the eight bytes at x are exactly the pairs these pixels need.
+			const uint8x8_t pairs = vld1_u8(src_u + x);
+			chroma_u = vtbl1_u8(pairs, gather_nv12_u);
+			chroma_v = vtbl1_u8(pairs, gather_nv12_v);
+		}
+		else
+		{
+			// Planar: four consecutive samples per component, taken as a scalar word so
+			// the last group of a row cannot read past the plane.
+			uint32_t u4;
+			uint32_t v4;
+			memcpy(&u4, src_u + (x >> 1), sizeof(u4));
+			memcpy(&v4, src_v + (x >> 1), sizeof(v4));
+			chroma_u = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(u4)), gather_planar);
+			chroma_v = vtbl1_u8(vreinterpret_u8_u32(vdup_n_u32(v4)), gather_planar);
+		}
+		const int16x8_t U = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_u)), bias);
+		const int16x8_t V = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(chroma_v)), bias);
+
+		const int32x4_t Yl = vmovl_s16(vget_low_s16(Y));
+		const int32x4_t Yh = vmovl_s16(vget_high_s16(Y));
+		const int32x4_t Ul = vmovl_s16(vget_low_s16(U));
+		const int32x4_t Uh = vmovl_s16(vget_high_s16(U));
+		const int32x4_t Vl = vmovl_s16(vget_low_s16(V));
+		const int32x4_t Vh = vmovl_s16(vget_high_s16(V));
+
+		const uint8x8_t R = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Vl, 1436), 10)),
+		                            vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Vh, 1436), 10)));
+		const uint8x8_t G = narrow8(vsubq_s32(Yl, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Ul, 352), vmulq_n_s32(Vl, 731)), 10)),
+		                            vsubq_s32(Yh, vshrq_n_s32(vaddq_s32(vmulq_n_s32(Uh, 352), vmulq_n_s32(Vh, 731)), 10)));
+		const uint8x8_t B = narrow8(vaddq_s32(Yl, vshrq_n_s32(vmulq_n_s32(Ul, 1815), 10)),
+		                            vaddq_s32(Yh, vshrq_n_s32(vmulq_n_s32(Uh, 1815), 10)));
+
+		// vk::Format::eB8G8R8A8Unorm is B, G, R, 255 in memory.
+		const uint8x8x4_t bgra = {B, G, R, opaque};
+		vst4_u8(out + x * 4, bgra);
 	}
+	return x;
+}
 #endif
 
-std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AImage * image)
+// Everything the upload path needs to know about a reader image. The plane pointers
+// are valid only while the AImage is alive, which is the case for the whole of
+// map_hardware_buffer.
+decoder::image_source decoder::source_from_aimage(AImage * image)
+{
+	image_source src;
+	src.aimage = image;
+	AImage_getFormat(image, &src.format);
+	AImage_getWidth(image, &src.width);
+	AImage_getHeight(image, &src.height);
+	for (int plane = 0; plane < 3; ++plane)
+	{
+		uint8_t * data = nullptr;
+		int length = 0;
+		if (AImage_getPlaneData(image, plane, &data, &length) != AMEDIA_OK)
+			continue;
+		src.plane[plane] = data;
+		src.plane_length[plane] = length;
+		AImage_getPlaneRowStride(image, plane, &src.row_stride[plane]);
+		AImage_getPlanePixelStride(image, plane, &src.pixel_stride[plane]);
+	}
+	return src;
+}
+
+std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(const image_source & src)
 {
 	std::unique_lock lock(hbm_mutex);
 
 	int api_level = android_api_level();
 
 #if __ANDROID_API__ >= 28
-	if (api_level >= 28)
+	// Only an AImage carries a hardware buffer, so a surface-less output buffer always
+	// takes the upload path below.
+	if (src.aimage and api_level >= 28)
 	{
 		// API 28+: Use AImage_getHardwareBuffer with AHardwareBuffer_describe
 		AHardwareBuffer * hardware_buffer = nullptr;
-		media_status_t hb_status = AImage_getHardwareBuffer(image, &hardware_buffer);
+		media_status_t hb_status = AImage_getHardwareBuffer(src.aimage, &hardware_buffer);
 		check(hb_status, "AImage_getHardwareBuffer");
 
 		AHardwareBuffer_Desc buffer_desc{};
@@ -745,7 +797,7 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 	}
 	else
 	{
-		// API 25: Use AImage_getPlanes with manual buffer upload
+		// A CPU-visible frame: copy its planes into a linear image the GPU can read.
 
 		// The defoveator passes decoder samplers as immutable samplers; the Adreno
 		// driver dereferences them while assigning pipeline-layout bindings, so a
@@ -754,26 +806,23 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		if (!*plain_sampler)
 		{
 			plain_sampler = vk::raii::Sampler(device, vk::SamplerCreateInfo{
-			        .magFilter = vk::Filter::eLinear,
-			        .minFilter = vk::Filter::eLinear,
-			        .mipmapMode = vk::SamplerMipmapMode::eNearest,
-			        .addressModeU = vk::SamplerAddressMode::eClampToEdge,
-			        .addressModeV = vk::SamplerAddressMode::eClampToEdge,
-			        .addressModeW = vk::SamplerAddressMode::eClampToEdge,
-			        .anisotropyEnable = false,
-			        .maxAnisotropy = 1,
-			        .compareEnable = false,
-			        .minLod = 0,
-			        .maxLod = 0,
-			});
+			                                                  .magFilter = vk::Filter::eLinear,
+			                                                  .minFilter = vk::Filter::eLinear,
+			                                                  .mipmapMode = vk::SamplerMipmapMode::eNearest,
+			                                                  .addressModeU = vk::SamplerAddressMode::eClampToEdge,
+			                                                  .addressModeV = vk::SamplerAddressMode::eClampToEdge,
+			                                                  .addressModeW = vk::SamplerAddressMode::eClampToEdge,
+			                                                  .anisotropyEnable = false,
+			                                                  .maxAnisotropy = 1,
+			                                                  .compareEnable = false,
+			                                                  .minLod = 0,
+			                                                  .maxLod = 0,
+			                                          });
 			spdlog::info("Created plain sampler for API < 28 decode path");
 		}
-		int32_t format;
-		AImage_getFormat(image, &format);
-		int32_t width;
-		AImage_getWidth(image, &width);
-		int32_t height;
-		AImage_getHeight(image, &height);
+		int32_t format = src.format;
+		int32_t width = src.width;
+		int32_t height = src.height;
 
 		vk::Format vk_format = vk::Format::eR8G8B8A8Unorm;
 		if (format == AIMAGE_FORMAT_YUV_420_888)
@@ -902,28 +951,42 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		switch (format)
 		{
 			case AIMAGE_FORMAT_YUV_420_888: {
-				// YUV420 planar
-				uint8_t * y_data = nullptr;
-				int y_data_length = 0;
-				check(AImage_getPlaneData(image, 0, &y_data, &y_data_length), "AImage_getPlaneData(0)");
-				int y_row_stride = 1;
-				check(AImage_getPlaneRowStride(image, 0, &y_row_stride), "AImage_getPlaneRowStride(0)");
+				// YUV420: the source has already resolved the plane pointers and
+				// strides - from the AImage plane API, or from the geometry the codec
+				// reported for its own output buffers.
+				const uint8_t * y_data = src.plane[0];
+				const int y_data_length = src.plane_length[0];
+				const int y_row_stride = src.row_stride[0];
 
-				uint8_t * u_data = nullptr;
-				int u_data_length = 0;
-				check(AImage_getPlaneData(image, 1, &u_data, &u_data_length), "AImage_getPlaneData(1)");
-				int u_row_stride = 1;
-				int u_pixel_stride = 1;
-				check(AImage_getPlaneRowStride(image, 1, &u_row_stride), "AImage_getPlaneRowStride(1)");
-				check(AImage_getPlanePixelStride(image, 1, &u_pixel_stride), "AImage_getPlanePixelStride(1)");
+				const uint8_t * u_data = src.plane[1];
+				const int u_data_length = src.plane_length[1];
+				const int u_row_stride = src.row_stride[1];
+				const int u_pixel_stride = src.pixel_stride[1];
 
-				uint8_t * v_data = nullptr;
-				int v_data_length = 0;
-				check(AImage_getPlaneData(image, 2, &v_data, &v_data_length), "AImage_getPlaneData(2)");
-				int v_row_stride = 1;
-				int v_pixel_stride = 1;
-				check(AImage_getPlaneRowStride(image, 2, &v_row_stride), "AImage_getPlaneRowStride(2)");
-				check(AImage_getPlanePixelStride(image, 2, &v_pixel_stride), "AImage_getPlanePixelStride(2)");
+				const uint8_t * v_data = src.plane[2];
+				int v_data_length = src.plane_length[2];
+				int v_row_stride = src.row_stride[2];
+				const int v_pixel_stride = src.pixel_stride[2];
+
+				if (not y_data or not u_data or not v_data)
+					throw std::runtime_error("decoded frame has no readable planes");
+
+				// Semi-planar: two chroma planes whose pixel stride is 2 is one interleaved
+				// UV plane by definition. This codec nevertheless reports plane 2 a whole
+				// chroma plane past plane 1 - measured 401343 bytes for an 896x448 chroma
+				// plane, one plane minus 65 bytes - rather than one byte past it, so
+				// following that pointer reads whatever follows the UV plane and the
+				// conversion turns the picture green. Derive V from U whenever both chroma
+				// planes are strided by two.
+				const uint8_t * reported_v_data = v_data;
+				const int reported_v_data_length = v_data_length;
+				const bool interleaved_uv = u_pixel_stride == 2 && v_pixel_stride == 2;
+				if (interleaved_uv)
+				{
+					v_data = u_data + 1;
+					v_data_length = u_data_length > 0 ? u_data_length - 1 : 0;
+					v_row_stride = u_row_stride;
+				}
 
 				// The codec's planes are uncached. Reading them byte at a time measured
 				// ~640 ms for one 832x896 frame - the whole throughput ceiling of this
@@ -934,7 +997,7 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				// the copy it saves.
 #ifdef __ARM_NEON
 				thread_local bool neon_ok = true;
-				const bool shared_chroma = u_pixel_stride == 2 && v_pixel_stride == 2 && v_data == u_data + 1;
+				const bool shared_chroma = interleaved_uv;
 				const bool planar = u_pixel_stride == 1 && v_pixel_stride == 1;
 				const bool stride3 = u_pixel_stride == 3 && v_pixel_stride == 3;
 				const bool vectorize = (shared_chroma || planar || stride3) && neon_ok;
@@ -947,12 +1010,15 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 					const size_t chroma_rows = (height + 1) / 2;
 					const size_t y_bytes = std::min<size_t>((size_t)y_row_stride * height, y_data_length);
 					const size_t u_bytes = std::min<size_t>((size_t)u_row_stride * chroma_rows, u_data_length);
-					const size_t v_bytes = std::min<size_t>((size_t)v_row_stride * chroma_rows, v_data_length);
+					// Interleaved UV is a single plane: V sits inside the bytes copied for
+					// U, so a second chroma buffer must neither be reserved nor copied -
+					// copying the reported plane-2 pointer is what read out of bounds here.
+					const size_t v_bytes = interleaved_uv ? 0 : std::min<size_t>((size_t)v_row_stride * chroma_rows, v_data_length);
 					if (yuv_staging.size() < y_bytes + u_bytes + v_bytes)
 						yuv_staging.resize(y_bytes + u_bytes + v_bytes);
 					uint8_t * y_staged = yuv_staging.data();
 					uint8_t * u_staged = y_staged + y_bytes;
-					uint8_t * v_staged = u_staged + u_bytes;
+					uint8_t * v_staged = interleaved_uv ? u_staged + 1 : u_staged + u_bytes;
 					// Whole rows, one memcpy each. Copying only the used span of each row
 					// (1280 byte rows hold an 832 pixel picture, so 1.86 MB instead of
 					// 2.29 MB) measured the same 19-20 ms: these reads run at about
@@ -961,8 +1027,44 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 					// the simpler one, so it stays.
 					memcpy(y_staged, y_data, y_bytes);
 					memcpy(u_staged, u_data, u_bytes);
-					memcpy(v_staged, v_data, v_bytes);
+					if (v_bytes != 0)
+						memcpy(v_staged, v_data, v_bytes);
 					staged_bytes = y_bytes + u_bytes + v_bytes;
+
+					// Temporary diagnostics: hand the codec's own planes out over adb, raw
+					// and unparsed, plus what the plane API claims about them, so the real
+					// layout can be settled from the bytes rather than from the reported
+					// strides (which disagree with the plane offsets on this codec). Two
+					// frames per stream, then never again.
+					static std::atomic<unsigned> dump_count{0};
+					if (unsigned n = dump_count++; n == 2 || n == 200)
+					{
+						const std::string base = "/storage/emulated/0/Android/data/org.meumeu.wivrn.local/files/dbg-" + std::to_string(stream_index) + '-' + std::to_string(n);
+						const std::array<const uint8_t *, 3> plane_src{y_data, u_data, reported_v_data};
+						const std::array<size_t, 3> plane_len{std::min<size_t>(y_data_length, 896 * 896),
+						                                      std::min<size_t>(u_data_length, 896 * 448),
+						                                      std::min<size_t>(reported_v_data_length, 896 * 448)};
+						for (unsigned p = 0; p < 3; ++p)
+						{
+							std::ofstream plane_file(base + "-p" + std::to_string(p), std::ios::binary);
+							plane_file.write(reinterpret_cast<const char *>(plane_src[p]), plane_len[p]);
+						}
+						auto head = [](const uint8_t * p) {
+							std::string s;
+							for (int i = 0; i < 16; ++i)
+								s += std::format("{:02x} ", p[i]);
+							return s;
+						};
+						spdlog::info("plane dump {}: lengths {} {} {}, heads [{}] [{}] [{}]",
+						             base,
+						             plane_len[0],
+						             plane_len[1],
+						             plane_len[2],
+						             head(y_data),
+						             head(u_data),
+						             head(reported_v_data));
+					}
+
 					y_data = y_staged;
 					u_data = u_staged;
 					v_data = v_staged;
@@ -977,24 +1079,24 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				if (!layout_logged)
 				{
 					layout_logged = true;
-					spdlog::info("Decoded YUV planes: {}x{}, row strides y {} u {} v {}, pixel strides u {} v {}, v {} bytes after u, {} bytes staged",
-					        width,
-					        height,
-					        y_row_stride,
-					        u_row_stride,
-					        v_row_stride,
-					        u_pixel_stride,
-					        v_pixel_stride,
-					        v_data - u_data,
-					        staged_bytes);
+					spdlog::info("Decoded YUV planes: {}x{}, row strides y {} u {} v {}, pixel strides u {} v {}, interleaved {}, v {} bytes after u, {} bytes staged",
+					             width,
+					             height,
+					             y_row_stride,
+					             u_row_stride,
+					             v_row_stride,
+					             u_pixel_stride,
+					             v_pixel_stride,
+					             interleaved_uv,
+					             v_data - u_data,
+					             staged_bytes);
 				}
 
 				// BT.601 conversion in fixed point (coefficients scaled by 1024), factored
 				// into a row helper so the vector path can own whole groups of eight
 				// pixels, this can finish each row, and the first-frame check below can run
 				// the same arithmetic into a reference buffer.
-				const auto scalar_row = [&](uint8_t * out, uint32_t y, uint32_t x_from)
-				{
+				const auto scalar_row = [&](uint8_t * out, uint32_t y, uint32_t x_from) {
 					const uint8_t * src_y = y_data + (size_t)y * y_row_stride;
 					const uint8_t * src_u = u_data + (size_t)(y >> 1) * u_row_stride;
 					const uint8_t * src_v = v_data + (size_t)(y >> 1) * v_row_stride;
@@ -1027,12 +1129,12 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 				if (vector_width != 0)
 					for (uint32_t y = 0; y < height; y++)
 						convert_yuv420_neon_row(y_data + (size_t)y * y_row_stride,
-						        u_data + (size_t)(y >> 1) * u_row_stride,
-						        v_data + (size_t)(y >> 1) * v_row_stride,
-						        dst + (size_t)y * dst_row_pitch,
-						        vector_width,
-						        u_pixel_stride,
-						        shared_chroma);
+						                        u_data + (size_t)(y >> 1) * u_row_stride,
+						                        v_data + (size_t)(y >> 1) * v_row_stride,
+						                        dst + (size_t)y * dst_row_pitch,
+						                        vector_width,
+						                        u_pixel_stride,
+						                        shared_chroma);
 
 				if (vector_width != 0 && !neon_checked)
 				{
@@ -1078,14 +1180,13 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 			}
 			default: {
 				// RGBA
-				uint8_t * src = nullptr;
-				int src_length = 0;
-				check(AImage_getPlaneData(image, 0, &src, &src_length), "AImage_getPlaneData(0)");
-				int row_stride = 1;
-				check(AImage_getPlaneRowStride(image, 0, &row_stride), "AImage_getPlaneRowStride(0)");
+				const uint8_t * rgba = src.plane[0];
+				const int row_stride = src.row_stride[0];
+				if (not rgba)
+					throw std::runtime_error("decoded frame has no readable planes");
 
 				for (uint32_t y = 0; y < height; y++)
-					memcpy(dst + (size_t)y * dst_row_pitch, src + (size_t)y * row_stride, width * 4);
+					memcpy(dst + (size_t)y * dst_row_pitch, rgba + (size_t)y * row_stride, width * 4);
 				break;
 			}
 		}
@@ -1116,17 +1217,120 @@ std::shared_ptr<decoder::mapped_hardware_buffer> decoder::map_hardware_buffer(AI
 		{
 			const auto profile_end = std::chrono::steady_clock::now();
 			spdlog::info("map_hardware_buffer #{}: {} ms to {} (pool {}), {} ms staging copy, {} ms convert, {} ms flush",
-			        map_profile_count,
-			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_alloc_end - profile_start).count(),
-			        profile_reused ? "reuse a pooled image" : "allocate an image",
-			        linear_pool.size(),
-			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_stage_end - profile_alloc_end).count(),
-			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_loop_end - profile_stage_end).count(),
-			        std::chrono::duration_cast<std::chrono::milliseconds>(profile_end - profile_loop_end).count());
+			             map_profile_count,
+			             std::chrono::duration_cast<std::chrono::milliseconds>(profile_alloc_end - profile_start).count(),
+			             profile_reused ? "reuse a pooled image" : "allocate an image",
+			             linear_pool.size(),
+			             std::chrono::duration_cast<std::chrono::milliseconds>(profile_stage_end - profile_alloc_end).count(),
+			             std::chrono::duration_cast<std::chrono::milliseconds>(profile_loop_end - profile_stage_end).count(),
+			             std::chrono::duration_cast<std::chrono::milliseconds>(profile_end - profile_loop_end).count());
 		}
 
 		return handle;
 	}
+}
+
+// Surface-less decode (API 25): turn one MediaCodec output buffer into a frame. The
+// codec's own buffers are the only frames whose bytes this device's CPU is guaranteed
+// to observe, and with no AImage to ask there is nothing to query about the layout, so
+// everything here comes from the output format recorded by on_media_format_changed.
+void decoder::deliver_output_buffer(int32_t index, const AMediaCodecBufferInfo & info)
+{
+	// push_data queues presentationTimeUs = frame_index * 10'000 and frame_infos
+	// arrives in decode order, so the head of the queue is this frame or an older one.
+	const uint64_t frame_index = (uint64_t(info.presentationTimeUs) + 5000) / 10000;
+
+	frame_infos.drop_until([frame_index](auto & x) { return x.feedback.frame_index >= frame_index; });
+	auto frame = frame_infos.pop_if([frame_index](auto & x) { return x.feedback.frame_index == frame_index; });
+	if (not frame)
+	{
+		spdlog::warn("No frame info for frame {}, dropping surface-less frame", frame_index);
+		return;
+	}
+
+	size_t buffer_size = 0;
+	uint8_t * base = AMediaCodec_getOutputBuffer(media_codec.get(), index, &buffer_size);
+	if (base == nullptr or buffer_size == 0)
+		throw std::runtime_error("AMediaCodec_getOutputBuffer gave no bytes");
+
+	const uint32_t stride = out_stride != 0 ? out_stride : stream_width;
+	const uint32_t slice = out_slice_height != 0 ? out_slice_height : stream_height;
+	const size_t luma_size = size_t(stride) * slice;
+	if (luma_size > buffer_size)
+		throw std::runtime_error("output buffer is smaller than its reported geometry");
+
+	image_source src;
+	src.format = AIMAGE_FORMAT_YUV_420_888; // the only layout the conversion implements
+	src.width = int32_t(stream_width);
+	src.height = int32_t(stream_height);
+
+	const size_t luma_offset = size_t(out_crop_top) * stride + out_crop_left;
+	if (luma_offset >= buffer_size)
+		throw std::runtime_error("crop lies outside the output buffer");
+	src.plane[0] = base + luma_offset;
+	src.row_stride[0] = int(stride);
+	src.plane_length[0] = int(buffer_size - luma_offset);
+
+	// NV12 is what was asked for and what these codecs answer with; planar is handled
+	// too. Anything else is treated as semi-planar, and the raw plane dump settles
+	// that question rather than another hour going green.
+	const bool planar = out_color_format == 0x13; // COLOR_FormatYUV420Planar
+	const size_t chroma_size = planar ? luma_size / 4 : luma_size / 2;
+	const size_t chroma_bytes = planar ? 2 * chroma_size : chroma_size;
+	const size_t chroma_offset = luma_size + size_t(out_crop_top / 2) * stride + out_crop_left / (planar ? 2 : 1);
+	if (chroma_offset + chroma_bytes > buffer_size)
+		throw std::runtime_error("chroma lies outside the output buffer");
+	src.plane[1] = base + chroma_offset;
+	src.row_stride[1] = int(stride);
+	src.pixel_stride[1] = planar ? 1 : 2;
+	src.plane_length[1] = int(buffer_size - chroma_offset);
+	// Semi-planar is one interleaved UV plane: plane 2 is its second byte, which the
+	// conversion derives from plane 1 anyway.
+	src.plane[2] = planar ? src.plane[1] + chroma_size : src.plane[1] + 1;
+	src.row_stride[2] = int(stride);
+	src.pixel_stride[2] = src.pixel_stride[1];
+	src.plane_length[2] = int(buffer_size - size_t(src.plane[2] - base));
+
+	// The reader path's profile line, same shape: how far apart the frames arrive and
+	// what mapping plus converting costs, once per 60 frames per stream.
+	thread_local std::chrono::steady_clock::time_point previous;
+	thread_local uint64_t profile_count = 0;
+	const auto entered = std::chrono::steady_clock::now();
+	const long gap_us = previous.time_since_epoch().count() == 0
+	                            ? 0
+	                            : std::chrono::duration_cast<std::chrono::microseconds>(entered - previous).count();
+	previous = entered;
+
+	auto vk_data = map_hardware_buffer(src);
+
+	const long work_us = std::chrono::duration_cast<std::chrono::microseconds>(
+	                             std::chrono::steady_clock::now() - entered)
+	                             .count();
+	if ((profile_count++ % 60) == 0)
+		spdlog::info("Surface-less frame profile #{}: {} ms since the previous frame, {} ms to map and convert",
+		             profile_count,
+		             gap_us / 1000,
+		             work_us / 1000);
+
+	// Nothing outlives the copy: the frame was read into a Vulkan image of our own, so
+	// the codec buffer goes back as soon as this function returns.
+	auto handle = std::make_shared<android_blit_handle>(
+	        frame->feedback,
+	        frame->view_info,
+	        *vk_data->image_view,
+	        *vk_data->vimage,
+	        vk_data->extent,
+	        vk_data->layout,
+	        std::move(vk_data),
+	        std::shared_ptr<AImageReader>{},
+	        AImage_ptr{});
+
+	if (auto scene = weak_scene.lock())
+		scene->push_blit_handle(accumulator, std::move(handle));
+
+	// The blit handle copied the feedback and reports it when the frame's fence
+	// signals, so this path has nothing left to return.
+	frame.reset();
 }
 
 void decoder::on_media_error(AMediaCodec *, void * userdata, media_status_t error, int32_t actionCode, const char * detail)
@@ -1143,9 +1347,56 @@ void decoder::on_media_error(AMediaCodec *, void * userdata, media_status_t erro
 			                .stream_index = self->stream_index});
 	}
 }
-void decoder::on_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat *)
+void decoder::on_media_format_changed(AMediaCodec *, void * userdata, AMediaFormat * format)
 {
-	spdlog::info("Mediacodec format changed");
+	auto self = (decoder *)userdata;
+	if (not self->surfaceless_decode)
+	{
+		spdlog::info("Mediacodec format changed");
+		return;
+	}
+	if (format == nullptr)
+		return;
+
+	int32_t value = 0;
+	int32_t crop_right = 0;
+	int32_t crop_bottom = 0;
+	self->out_stride = 0;
+	self->out_slice_height = 0;
+	self->out_color_format = 0;
+	self->out_crop_left = 0;
+	self->out_crop_top = 0;
+	if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_STRIDE, &value))
+		self->out_stride = uint32_t(value);
+	// The NDK either marks these keys API 28 (slice-height) or never names them at all
+	// (the crop), yet a MediaFormat key is only a string and these are the names
+	// MediaFormat itself uses, so ask for them directly.
+	if (AMediaFormat_getInt32(format, "slice-height", &value))
+		self->out_slice_height = uint32_t(value);
+	if (AMediaFormat_getInt32(format, AMEDIAFORMAT_KEY_COLOR_FORMAT, &value))
+		self->out_color_format = value;
+	if (AMediaFormat_getInt32(format, "crop-left", &value))
+		self->out_crop_left = value;
+	if (AMediaFormat_getInt32(format, "crop-top", &value))
+		self->out_crop_top = value;
+	if (AMediaFormat_getInt32(format, "crop-right", &crop_right))
+		crop_right += 1;
+	if (AMediaFormat_getInt32(format, "crop-bottom", &crop_bottom))
+		crop_bottom += 1;
+	// The stride and colour format are the two numbers the conversion cannot survive
+	// without, and on a tiled answer no amount of pointer arithmetic fixes the
+	// picture, so they belong in the log rather than in a hexdump afterwards.
+	spdlog::info(
+	        "surface-less output format: coded {}x{} stride {} slice {} crop [{},{},{},{}] color {:#x}",
+	        self->stream_width,
+	        self->stream_height,
+	        self->out_stride,
+	        self->out_slice_height,
+	        self->out_crop_left,
+	        self->out_crop_top,
+	        crop_right,
+	        crop_bottom,
+	        uint32_t(self->out_color_format));
 }
 void decoder::on_media_input_available(AMediaCodec * media_codec, void * userdata, int32_t index)
 {
@@ -1161,9 +1412,26 @@ void decoder::on_media_input_available(AMediaCodec * media_codec, void * userdat
 void decoder::on_media_output_available(AMediaCodec * media_codec, void * userdata, int32_t index, AMediaCodecBufferInfo * bufferInfo)
 {
 	auto self = (decoder *)userdata;
+	const AMediaCodecBufferInfo info = bufferInfo != nullptr ? *bufferInfo : AMediaCodecBufferInfo{};
 	self->jobs.push([=]() {
-		auto status = AMediaCodec_releaseOutputBuffer(media_codec, index, true);
-		// will trigger on_image_available through ImageReader
+		// Surface-less: these bytes are the frame, so they are read here and the buffer
+		// goes back unrendered - there is no surface to render to. With a surface the
+		// release itself is what pushes the frame into the ImageReader.
+		if (self->surfaceless_decode and info.size != 0)
+		{
+			try
+			{
+				self->deliver_output_buffer(index, info);
+			}
+			catch (const std::exception & e)
+			{
+				static std::atomic<uint64_t> drops{0};
+				const uint64_t count = ++drops;
+				if ((count % 60) == 1)
+					spdlog::warn("Dropped surface-less frame ({} so far): {}", count, e.what());
+			}
+		}
+		auto status = AMediaCodec_releaseOutputBuffer(media_codec, index, not self->surfaceless_decode and info.size != 0);
 		if (status != AMEDIA_OK)
 			spdlog::error("AMediaCodec_releaseOutputBuffer: MediaCodec error {}({})",
 			              int(status),

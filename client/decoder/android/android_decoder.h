@@ -84,7 +84,18 @@ private:
 	shard_accumulator * accumulator;
 
 	std::thread pump_thread; // API < 28: synchronous MediaCodec pump
-	bool cpu_decode_path = false; // API < 26: planes copied into a Vulkan image, AImage releasable
+	// API < 26: no output surface at all - the codec's own output buffers are the
+	// only frames this device's CPU can read (see the constructor).
+	bool surfaceless_decode = false;
+	// Stream picture size; a surface-less frame is cropped to it.
+	uint32_t stream_width = 0;
+	uint32_t stream_height = 0;
+	// Geometry of the surface-less output format, as the codec reported it.
+	uint32_t out_stride = 0;
+	uint32_t out_slice_height = 0;
+	int32_t out_color_format = 0;
+	int32_t out_crop_left = 0;
+	int32_t out_crop_top = 0;
 	std::atomic<bool> pump_stop{false};
 
 	void on_image_available(AImageReader * reader);
@@ -125,8 +136,29 @@ private:
 	std::vector<uint8_t> yuv_staging;
 	vk::raii::RenderPass renderpass = nullptr;
 
+	// A decoded frame as the CPU upload path sees it: either an AImage handed over by
+	// an AImageReader, or the linear bytes of a MediaCodec output buffer when decoding
+	// surface-less. The conversion needs nothing but the planes, their strides and the
+	// picture size, so one pool and one conversion serve both.
+	struct image_source
+	{
+		AImage * aimage = nullptr; // set only when the buffer can be imported as a hardware buffer
+		int32_t format = AIMAGE_FORMAT_YUV_420_888;
+		int32_t width = 0;
+		int32_t height = 0;
+		const uint8_t * plane[3] = {};
+		int plane_length[3] = {};
+		int row_stride[3] = {1, 1, 1};
+		int pixel_stride[3] = {1, 1, 1};
+	};
+
+	static image_source source_from_aimage(AImage * image);
+
 	void create_sampler(const AHardwareBuffer_Desc & buffer_desc, vk::AndroidHardwareBufferFormatPropertiesANDROID & ahb_format);
-	std::shared_ptr<mapped_hardware_buffer> map_hardware_buffer(AImage *);
+	std::shared_ptr<mapped_hardware_buffer> map_hardware_buffer(const image_source &);
+
+	// Surface-less decode: convert one codec output buffer and hand it to the scene.
+	void deliver_output_buffer(int32_t index, const AMediaCodecBufferInfo & info);
 
 public:
 	decoder(vk::raii::Device & device,
