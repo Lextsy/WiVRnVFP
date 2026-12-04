@@ -45,6 +45,8 @@ class video_encoder;
 
 class compositor : public comp_base
 {
+	friend class wivrn_session;
+
 public:
 	struct image
 	{

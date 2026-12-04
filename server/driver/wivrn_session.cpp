@@ -884,6 +884,11 @@ void wivrn_session::operator()(from_headset::stream_tab_changed && event)
 
 void wivrn_session::operator()(from_headset::get_application_list && request)
 {
+	// Only the headset's stream scene asks for the application list, so this is
+	// the first moment it is certainly alive to act on a stream description.
+	// Re-send one in case the original arrived while the client was handshaking.
+	compositor.send_video_stream_description();
+
 	to_headset::application_list response{
 	        .language = std::move(request.language),
 	        .country = std::move(request.country),
