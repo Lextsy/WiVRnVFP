@@ -23,6 +23,7 @@
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
 #include <chrono>
+#include <deque>
 #include <poll.h>
 
 using namespace wivrn;
@@ -48,6 +49,51 @@ private:
 
 	std::atomic<uint64_t> bytes_sent_ = 0;
 	std::atomic<uint64_t> bytes_received_ = 0;
+
+	// Packets received by poll_capturing whose visitor declined them; replayed to
+	// the scene that owns the session once it exists.
+	std::deque<wivrn::to_headset::packets> pending_packets;
+
+	template <typename F>
+	int poll_impl(F && dispatch, std::chrono::milliseconds timeout)
+	{
+		pollfd fds[2] = {};
+		fds[0].events = POLLIN;
+		fds[0].fd = stream.get_fd();
+		fds[1].events = POLLIN;
+		fds[1].fd = control.get_fd();
+
+		while (auto packet = stream.receive_pending(&bytes_received_))
+			dispatch(std::move(*packet));
+		while (auto packet = control.receive_pending(&bytes_received_))
+			dispatch(std::move(*packet));
+
+		int r = ::poll(fds, std::size(fds), timeout.count());
+		if (r < 0)
+			throw std::system_error(errno, std::system_category());
+
+		if (fds[0].revents & (POLLHUP | POLLERR))
+			throw std::runtime_error("Error on stream socket");
+
+		if (fds[1].revents & (POLLHUP | POLLERR))
+			throw std::runtime_error("Error on control socket");
+
+		if (fds[0].revents & POLLIN)
+		{
+			auto packet = stream.receive(&bytes_received_);
+			if (packet)
+				dispatch(std::move(*packet));
+		}
+
+		if (fds[1].revents & POLLIN)
+		{
+			auto packet = control.receive(&bytes_received_);
+			if (packet)
+				dispatch(std::move(*packet));
+		}
+
+		return r;
+	}
 
 	template <typename T>
 	void handshake(T address, bool tcp_only, crypto::key & headset_keypair, std::function<std::string(int fd)> pin_enter);
@@ -78,44 +124,25 @@ public:
 	template <typename T>
 	int poll(T && visitor, std::chrono::milliseconds timeout)
 	{
-		pollfd fds[2] = {};
-		fds[0].events = POLLIN;
-		fds[0].fd = stream.get_fd();
-		fds[1].events = POLLIN;
-		fds[1].fd = control.get_fd();
+		return poll_impl([&](wivrn::to_headset::packets && packet) { std::visit(std::forward<T>(visitor), std::move(packet)); }, timeout);
+	}
 
-		while (auto packet = stream.receive_pending(&bytes_received_))
-			std::visit(std::forward<T>(visitor), std::move(*packet));
-		while (auto packet = control.receive_pending(&bytes_received_))
-			std::visit(std::forward<T>(visitor), std::move(*packet));
+	// Same as poll(), except that packets the visitor does not claim are kept
+	// instead of being discarded, and delivered later by take_pending_packets().
+	template <typename T>
+	int poll_capturing(T && visitor, std::chrono::milliseconds timeout)
+	{
+		return poll_impl([&](wivrn::to_headset::packets && packet) {
+			if (not std::visit(std::forward<T>(visitor), std::move(packet)))
+				pending_packets.push_back(std::move(packet));
+		}, timeout);
+	}
 
-		int r = ::poll(fds, std::size(fds), timeout.count());
-		if (r < 0)
-			throw std::system_error(errno, std::system_category());
-
-		if (fds[0].revents & (POLLHUP | POLLERR))
-			throw std::runtime_error("Error on stream socket");
-
-		if (fds[1].revents & (POLLHUP | POLLERR))
-			throw std::runtime_error("Error on control socket");
-
-		if (fds[0].revents & POLLIN)
-		{
-			auto packet = stream.receive(&bytes_received_);
-			if (packet)
-			{
-				std::visit(std::forward<T>(visitor), std::move(*packet));
-			}
-		}
-
-		if (fds[1].revents & POLLIN)
-		{
-			auto packet = control.receive(&bytes_received_);
-			if (packet)
-				std::visit(std::forward<T>(visitor), std::move(*packet));
-		}
-
-		return r;
+	std::deque<wivrn::to_headset::packets> take_pending_packets()
+	{
+		std::deque<wivrn::to_headset::packets> pending;
+		pending.swap(pending_packets);
+		return pending;
 	}
 
 	uint64_t bytes_received() const

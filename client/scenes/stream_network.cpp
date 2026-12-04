@@ -31,6 +31,22 @@ void scenes::stream::process_packets()
 #ifdef __ANDROID__
 	application::instance().setup_jni();
 #endif
+	// The server sends video_stream_description as soon as it resumes the session,
+	// which can be before this scene exists; the handshake kept it (and anything
+	// else queued behind it) for us.
+	for (auto && packet: network_session->take_pending_packets())
+	{
+		try
+		{
+			std::visit(*this, std::move(packet));
+		}
+		catch (std::exception & e)
+		{
+			spdlog::info("Exception in network thread, exiting: {}", e.what());
+			exit();
+		}
+	}
+
 	while (state_ != state::shutdown)
 	{
 		try

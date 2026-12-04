@@ -202,10 +202,26 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
 	send_stream(from_headset::handshake{});
 
 	// Wait for second handshake
+	//
+	// The server queues feature_control and video_stream_description right behind
+	// its handshake, and only scenes::stream handles those, so packets this wait
+	// does not claim are kept for it instead of being dropped.
 	auto timeout = std::chrono::steady_clock::now() + 10s;
+	bool handshake_received = false;
 	while (true)
 	{
-		if (poll([](const auto && packet) { return std::is_same_v<std::remove_cvref_t<decltype(packet)>, to_headset::handshake>; }, 100ms))
+		poll_capturing([&handshake_received](const auto && packet) {
+			if constexpr (std::is_same_v<std::remove_cvref_t<decltype(packet)>, to_headset::handshake>)
+			{
+				handshake_received = true;
+				return true;
+			}
+			else
+				return false;
+		},
+		        100ms);
+
+		if (handshake_received)
 		{
 			return;
 		}
