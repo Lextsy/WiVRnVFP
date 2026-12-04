@@ -190,7 +190,28 @@ decoder::decoder(
 			AMediaFormat_setInt32(format.get(), AMEDIAFORMAT_KEY_COLOR_FORMAT, 0x15);
 		}
 
-		media_codec.reset(AMediaCodec_createDecoderByType(mime(description.codec[stream_index])));
+		if (surfaceless_decode)
+		{
+			// The Qualcomm hardware component cannot honour a linear output format in
+			// buffer mode on this device: it decodes every frame, then logs
+			// "OMX-VDEC-1080P: Failed color conversion" and never returns an output
+			// buffer, so exactly one frame ever reaches the client and MediaCodec
+			// reports "no buffer" from then on. Google's software component writes
+			// plain NV12 into CPU memory, which is what this path reads.
+			const std::string_view type = mime(description.codec[stream_index]);
+			const char * software = type == "video/hevc" ? "OMX.google.h265.decoder"
+			                    : type == "video/avc"    ? "OMX.google.h264.decoder"
+			                                             : nullptr;
+			if (software != nullptr)
+			{
+				media_codec.reset(AMediaCodec_createCodecByName(software));
+				if (media_codec)
+					spdlog::info("Created surface-less decoder {}", software);
+			}
+		}
+
+		if (not media_codec)
+			media_codec.reset(AMediaCodec_createDecoderByType(mime(description.codec[stream_index])));
 
 		if (not media_codec)
 			throw std::runtime_error(std::string("Cannot create decoder for MIME type ") + mime(description.codec[stream_index]));
