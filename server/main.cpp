@@ -407,7 +407,13 @@ void update_fsm()
 
 		if (not server_running)
 		{
-			runtime_setter.reset();
+			// Only undo a connection-driven registration. With --early-active-runtime the
+			// runtime is deliberately registered for the whole life of the server, because
+			// that is what lets a Steam game start while no headset is connected; resetting
+			// it here deleted ~/.config/openxr/1/active_runtime.json as soon as the
+			// previous session ended and the next game launch found no OpenXR device.
+			if (do_active_runtime)
+				runtime_setter.reset();
 
 			g_timeout_add(delay_next_try.count(), [](void *) {
 				start_listening();
