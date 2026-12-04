@@ -868,14 +868,22 @@ void scenes::stream::render(const XrFrameState & frame_state)
 
 	if (state_ == state::stalled)
 	{
-		network_session->send_control(from_headset::get_application_list{
-		        .language = application::get_messages_info().language,
-		        .country = application::get_messages_info().country,
-		        .variant = application::get_messages_info().variant,
-		});
+		// An idle headset has no frames to show; this is where the application
+		// launcher belongs. Popping the scene here closed the session, which
+		// dropped the server's stream socket ("Connection refused") and killed the
+		// application session, so no application could ever be started from here.
+		XrTime now = instance.now();
+		if (now - last_app_list_request > 1'000'000'000)
+		{
+			last_app_list_request = now;
+			network_session->send_control(from_headset::get_application_list{
+			        .language = application::get_messages_info().language,
+			        .country = application::get_messages_info().country,
+			        .variant = application::get_messages_info().variant,
+			});
+		}
 
-		next_gui_status = stream_tab::hidden;
-		application::pop_scene();
+		next_gui_status = stream_tab::applications;
 	}
 
 	if (device.waitForFences(*fence, VK_TRUE, UINT64_MAX) == vk::Result::eTimeout)
