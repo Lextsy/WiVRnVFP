@@ -325,17 +325,24 @@ struct session
 		wvr::TextureParams texture;
 	};
 
+	// One frame in flight per slot: its submits and the fence that signals
+	// once its presentation copies reached the Wave textures. The render
+	// thread waits for room instead of overwriting, so a fence is recycled
+	// only after the submit thread has waited on it and reset it.
+	struct submit_slot
+	{
+		std::vector<wave_submit> submits;
+		VkFence fence = VK_NULL_HANDLE;
+	};
+
 	std::thread submit_thread;
 	std::mutex submit_mutex;
 	std::condition_variable submit_cv;
-	std::vector<wave_submit> pending_submits;
-	VkFence submit_fence = VK_NULL_HANDLE;
-	bool submit_work = false;
+	std::condition_variable submit_space_cv;
+	std::deque<submit_slot> submit_queue;
+	std::deque<VkFence> free_fences;
 	bool submit_shutdown = false;
-	// Round-robin fences for the presentation copies: a slot is reused only
-	// after three frames, long after the submit thread has waited on it.
-	std::array<VkFence, 3> copy_fences{};
-	uint32_t copy_fence_next = 0;
+	std::array<VkFence, 4> copy_fences{};
 
 	~session();
 

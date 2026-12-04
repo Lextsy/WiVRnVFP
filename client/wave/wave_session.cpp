@@ -103,13 +103,12 @@ void submit_loop(session & s)
 		VkFence fence = VK_NULL_HANDLE;
 		{
 			std::unique_lock lock(s.submit_mutex);
-			s.submit_cv.wait(lock, [&] { return s.submit_work or s.submit_shutdown; });
+			s.submit_cv.wait(lock, [&] { return not s.submit_queue.empty() or s.submit_shutdown; });
 			if (s.submit_shutdown)
 				return;
-			submits = std::move(s.pending_submits);
-			s.pending_submits.clear();
-			fence = s.submit_fence;
-			s.submit_work = false;
+			submits = std::move(s.submit_queue.front().submits);
+			fence = s.submit_queue.front().fence;
+			s.submit_queue.pop_front();
 		}
 
 		const device_vulkan & vk = device_entries(s.vk_device);
@@ -130,6 +129,17 @@ void submit_loop(session & s)
 			wvr::SubmitError submit_error = api->SubmitFrame(submit.eye, &submit.texture, &pose, wvr::SubmitExtend_Default);
 			if (submit_error != wvr::SubmitError_None)
 				spdlog::warn("WaveVR: WVR_SubmitFrame failed with {}", int(submit_error));
+		}
+
+		// The fence did its job: reset it for its next life and hand it back,
+		// so the render thread can only ever pick a fence nobody is waiting on.
+		if (fence != VK_NULL_HANDLE)
+		{
+			if (vk.ResetFences != nullptr)
+				vk.ResetFences(s.vk_device, 1, &fence);
+			std::lock_guard lock(s.submit_mutex);
+			s.free_fences.push_back(fence);
+			s.submit_space_cv.notify_all();
 		}
 	}
 }
@@ -548,17 +558,6 @@ XrResult locate_views(XrSession handle, const XrViewLocateInfo * info, XrViewSta
 	refresh_poses(*s);
 
 	glm::mat4 head = pose_to_matrix(s->sync_poses[wvr::DeviceType_HMD]);
-	static uint64_t h_log = 0;
-	if ((h_log++ % 120) == 0)
-	{
-		const wvr::Pose & rp = s->sync_poses[wvr::DeviceType_HMD].rawPose;
-		glm::quat rq(rp.rotation.w, rp.rotation.x, rp.rotation.y, rp.rotation.z);
-		glm::quat mq = matrix_to_quaternion(head);
-		wvr::Matrix4f eth = wvr::api::get()->GetTransformFromEyeToHead(wvr::Eye_Left, wvr::NumDoF_6DoF);
-		spdlog::info("head cmp: mat q {:.3f} {:.3f} {:.3f} {:.3f} raw q {:.3f} {:.3f} {:.3f} {:.3f} rawp {:.3f} {:.3f} {:.3f} eth m3 {} {} {} m03 {} {} {}",
-		        mq.w, mq.x, mq.y, mq.z, rq.w, rq.x, rq.y, rq.z, rp.position.v[0], rp.position.v[1], rp.position.v[2],
-		        eth.m[3][0], eth.m[3][1], eth.m[3][2], eth.m[0][3], eth.m[1][3], eth.m[2][3]);
-	}
 	glm::mat4 from_base = glm::affineInverse(base_space->transform);
 
 	*count = std::min(capacity, 2u);
@@ -728,12 +727,6 @@ XrResult end_frame(XrSession handle, const XrFrameEndInfo * info)
 			}
 
 			wvr::TextureParams texture = api->GetTexture(sc->queues[view_index], sc->presented_index);
-			static uint64_t t_log = 0;
-			if ((t_log++ % 120) == 0)
-				spdlog::info("present uv {}: low {} {} up {} {} handle {}", view_index,
-				        texture.layout.leftLowUVs.v[0], texture.layout.leftLowUVs.v[1],
-				        texture.layout.rightUpUVs.v[0], texture.layout.rightUpUVs.v[1],
-				        texture.id);
 			sc->submitted_to_wave = true;
 			submits.push_back({wvr::Eye(view_index), texture});
 		}
@@ -750,23 +743,41 @@ XrResult end_frame(XrSession handle, const XrFrameEndInfo * info)
 		const VkFenceCreateInfo fence_info{
 		        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
 		};
+		std::lock_guard lock(s->submit_mutex);
 		for (VkFence & f: s->copy_fences)
+		{
 			vk.CreateFence(s->vk_device, &fence_info, nullptr, &f);
+			s->free_fences.push_back(f);
+		}
 	}
-	if (s->copy_fences[0] != VK_NULL_HANDLE)
+	// Take a slot in the submit queue, waiting briefly rather than dropping the
+	// frame: the panel only updates on a submit, and a full queue only means
+	// Wave's submit IPC is momentarily the bottleneck.
+	bool have_room = true;
 	{
-		fence = s->copy_fences[s->copy_fence_next];
-		s->copy_fence_next = (s->copy_fence_next + 1) % uint32_t(s->copy_fences.size());
-		if (vk.ResetFences != nullptr)
-			vk.ResetFences(s->vk_device, 1, &fence);
+		std::unique_lock lock(s->submit_mutex);
+		have_room = s->submit_space_cv.wait_for(
+		        lock, std::chrono::milliseconds(50), [&] { return s->submit_shutdown or s->submit_queue.size() < s->copy_fences.size(); });
+		if (not s->free_fences.empty())
+		{
+			fence = s->free_fences.front();
+			s->free_fences.pop_front();
+		}
 	}
 	submit_pending_copies(*s, fence);
 
+	if (have_room and not s->submit_shutdown)
 	{
 		std::lock_guard lock(s->submit_mutex);
-		s->pending_submits = std::move(submits);
-		s->submit_fence = fence;
-		s->submit_work = true;
+		s->submit_queue.push_back(session::submit_slot{std::move(submits), fence});
+	}
+	else if (fence != VK_NULL_HANDLE)
+	{
+		static uint64_t submit_dropped = 0;
+		if ((submit_dropped++ % 60) == 0)
+			spdlog::warn("WaveVR: submit queue full, frame dropped (count {})", submit_dropped);
+		std::lock_guard lock(s->submit_mutex);
+		s->free_fences.push_back(fence);
 	}
 	s->submit_cv.notify_one();
 
